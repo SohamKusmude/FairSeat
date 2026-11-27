@@ -8,7 +8,14 @@ import './App.css'
 import { loadDemoData, resetDemoData, saveDemoData } from './services/demoStore'
 import { feePaise, finalPricePaise, formatPaise } from './utils/money'
 import { canCancel, cancelRefundPaise, holdExpiry, offerExpiry, canOffer, checkInOnce, canChooseSeatCount } from './utils/rules'
-import { getEventStartsAt, getIndiaDateTimeInputs, hasEventChanges, upsertEvent } from './utils/eventEditor'
+import {
+  getEventStartsAt,
+  getIndiaDateTimeInputs,
+  hasEventChanges,
+  isCustomerVisibleEvent,
+  upsertEvent,
+  validateEventForPublish,
+} from './utils/eventEditor'
 
 const DATA_KEY = 'fairseat.demo.v2'
 function code(prefix) {
@@ -110,7 +117,7 @@ function Shell() {
           <Route path="/terms" element={<Policy type="terms" />} />
           <Route path="/privacy" element={<Policy type="privacy" />} />
           <Route path="/refund-rules" element={<Policy type="refund" />} />
-          <Route path="/organiser" element={<OrganiserGuard account={account}><Organiser data={data} account={account} /></OrganiserGuard>} />
+          <Route path="/organiser" element={<OrganiserGuard account={account}><Organiser data={data} update={update} account={account} /></OrganiserGuard>} />
           <Route path="/organiser/events/new" element={<OrganiserGuard account={account}><EventEditor data={data} update={update} account={account} /></OrganiserGuard>} />
           <Route path="/organiser/events/:id" element={<OrganiserGuard account={account}><EventEditor data={data} update={update} account={account} /></OrganiserGuard>} />
           <Route path="/organiser/checkin" element={<OrganiserGuard account={account}><CheckIn data={data} update={update} /></OrganiserGuard>} />
@@ -152,7 +159,7 @@ function SeatMap({data,update,account}) {
   const {id}=useParams(); const navigate=useNavigate(); const location=useLocation()
   const event=[...data.events,data.pastEvent].find((e)=>e.id===id)
   const [selected,setSelected]=useState(()=>data.pendingSelection?.eventId===id?data.pendingSelection.seats:[]); const [error,setError]=useState(''); const [share,setShare]=useState('')
-  if(!event)return <Navigate to="/404" replace/>
+  if(!isCustomerVisibleEvent(event))return <NotFound/>
   const sold=Object.values(event.seats).every((row)=>Object.values(row).every((s)=>s==='booked'))
   const toggle=(row,number)=>{
     const label=`${row}${number}`; const state=event.seats[row][number]
@@ -322,9 +329,107 @@ function Checkout({data,update,account}) {
     return <div className="page policy-page"><button className="back-link" onClick={()=>navigate(-1)}><ArrowLeft size={18}/>Back</button><h1>{text[0]}</h1><section className="card">{text.slice(1).map((item)=><p key={item}>{item}</p>)}{type==='help'&&reset&&<button className="danger-button" onClick={()=>{reset();window.location.href='/'}}>Reset demo data</button>}</section></div>
   }
   function OrganiserGuard({account,children}) {return account?.role==='organiser'?children:<Navigate to="/" replace/>}
-  function Organiser({data,account}) {
-    const navigate=useNavigate();const events=data.events.filter((e)=>e.organiserId===account.id)
-    return <div className="page organiser-page"><div className="page-heading"><div><span className="eyebrow">Organiser</span><h1>Dashboard</h1></div><button className="primary-button" onClick={()=>navigate('/organiser/events/new')}>Create event</button></div>{events.map((event)=>{const seats=Object.values(event.seats).flatMap((row)=>Object.values(row));const sold=seats.filter((s)=>s==='booked').length;const waitlist=Object.values(data.waitlists).filter((w)=>w.eventId===event.id).length;return <article className="card organiser-event" key={event.id}><div><h2>{event.title}</h2><p>{dateLabel(event.startsAt)} · {event.venue}</p></div><div className="organiser-metrics"><div><span>Seats sold</span><strong>{sold}</strong></div><div><span>Waitlist</span><strong>{waitlist}</strong></div></div><div className="organiser-actions"><button className="secondary-button" onClick={()=>navigate(`/organiser/events/${event.id}`)}>Edit event</button><Link className="secondary-button" to="/organiser/checkin">Check in</Link></div></article>})}<button className="secondary-button" onClick={()=>navigate('/organiser/checkin')}>Open entry scan</button></div>
+  function Organiser({data,account,update}) {
+    const navigate=useNavigate()
+    const [filter,setFilter]=useState('all')
+    const [pendingPublish,setPendingPublish]=useState(null)
+    const [publishingId,setPublishingId]=useState('')
+    const [publishError,setPublishError]=useState('')
+    const publishing=useRef(false)
+    const events=data.events.filter((event)=>event.organiserId===account.id)
+    const counts={
+      all:events.length,
+      published:events.filter((event)=>event.status==='published').length,
+      draft:events.filter((event)=>event.status==='draft').length,
+      cancelled:events.filter((event)=>event.status==='cancelled').length,
+    }
+    const shown=filter==='all'?events:events.filter((event)=>event.status===filter)
+    const filters=[['all','All'],['published','Published'],['draft','Drafts'],['cancelled','Cancelled']]
+    const statusLabels={published:'Published',draft:'Draft',cancelled:'Cancelled'}
+
+    const publishDraft=async()=>{
+      if(!pendingPublish||publishing.current)return
+      const errors=validateEventForPublish(pendingPublish)
+      if(Object.keys(errors).length){
+        const eventId=pendingPublish.id
+        setPendingPublish(null)
+        navigate(`/organiser/events/${eventId}`,{state:{validationErrors:errors}})
+        return
+      }
+
+      publishing.current=true
+      setPublishingId(pendingPublish.id)
+      setPublishError('')
+      try{
+        await update((draft)=>{
+          const index=draft.events.findIndex((event)=>event.id===pendingPublish.id&&event.organiserId===account.id)
+          if(index<0)throw new Error('This event is no longer available.')
+          if(draft.events[index].status!=='draft')throw new Error('This event is no longer a draft.')
+          draft.events[index]={...draft.events[index],status:'published'}
+          return draft
+        })
+        navigate(`/events/${pendingPublish.id}`,{state:{eventNotice:'Event published'}})
+      }catch(error){
+        const detail=error instanceof Error?error.message:'Unknown error'
+        setPublishError(`Event could not be published: ${detail}`)
+        setPendingPublish(null)
+      }finally{
+        publishing.current=false
+        setPublishingId('')
+      }
+    }
+
+    return <div className="page organiser-page">
+      <div className="page-heading">
+        <div><span className="eyebrow">Organiser</span><h1>Dashboard</h1></div>
+        <button className="primary-button" onClick={()=>navigate('/organiser/events/new')}>Create event</button>
+      </div>
+      {publishError&&<div className="error-banner organiser-publish-error" role="alert">{publishError}</div>}
+      <div className="organiser-filters" role="group" aria-label="Filter events">
+        {filters.map(([value,label])=><button
+          key={value}
+          type="button"
+          className={`filter${filter===value?' active':''}`}
+          aria-pressed={filter===value}
+          onClick={()=>setFilter(value)}
+        >{label} ({counts[value]})</button>)}
+      </div>
+      {shown.length===0
+        ?<div className="empty-state organiser-empty"><h2>{filter==='all'?'No events yet':`No ${filter==='draft'?'draft':filter} events`}</h2><p>{filter==='all'?'Create an event to get started.':'There are no events in this filter.'}</p></div>
+        :<div className="organiser-events">{shown.map((event)=>{
+          const isDraft=event.status==='draft'
+          const seats=Object.values(event.seats).flatMap((row)=>Object.values(row))
+          const sold=seats.filter((seat)=>seat==='booked').length
+          const waitlist=Object.values(data.waitlists).filter((entry)=>entry.eventId===event.id).length
+          return <article className={`card organiser-event organiser-event-${event.status}`} key={event.id}>
+            <div className="organiser-event-summary">
+              <div className="organiser-event-title">
+                <h2>{event.title}</h2>
+                <span className={`event-status-label event-status-${event.status}`}>{statusLabels[event.status]||event.status}</span>
+              </div>
+              <p>{dateLabel(event.startsAt)} · {event.venue}</p>
+              {isDraft&&<p className="draft-visibility-note">Not published yet. Customers cannot see this event.</p>}
+            </div>
+            {!isDraft&&<div className="organiser-metrics">
+              <div><span>Seats sold</span><strong>{sold}</strong></div>
+              <div><span>Waitlist</span><strong>{waitlist}</strong></div>
+            </div>}
+            <div className="organiser-actions">
+              <button className="secondary-button" onClick={()=>navigate(`/organiser/events/${event.id}`)}>{isDraft?'Edit draft':'Edit event'}</button>
+              {isDraft
+                ?<button className="primary-button" disabled={publishingId===event.id} onClick={()=>setPendingPublish(event)}>{publishingId===event.id?'Publishing...':'Publish'}</button>
+                :<Link className="secondary-button" to="/organiser/checkin">Check in</Link>}
+            </div>
+          </article>
+        })}</div>}
+      <button className="secondary-button organiser-checkin-link" onClick={()=>navigate('/organiser/checkin')}>Open entry scan</button>
+      {pendingPublish&&<div className="dialog-backdrop"><section className="dialog" role="dialog" aria-modal="true" aria-labelledby="publish-draft-title">
+        <h2 id="publish-draft-title">Publish {pendingPublish.title?.trim()||'this draft'}?</h2>
+        <p>Customers will be able to find and book this event once it is published.</p>
+        <button className="primary-button" disabled={publishingId===pendingPublish.id} onClick={()=>void publishDraft()}>{publishingId===pendingPublish.id?'Publishing...':'Confirm publish'}</button>
+        <button className="secondary-button" disabled={publishingId===pendingPublish.id} onClick={()=>setPendingPublish(null)}>Cancel</button>
+      </section></div>}
+    </div>
   }
   function EventEditor({data,update,account}) {
     const {id}=useParams()
@@ -351,7 +456,7 @@ function Checkout({data,update,account}) {
         price:String(existing?existing.pricePaise/100:200),
       }
     })
-    const [errors,setErrors]=useState({})
+    const [errors,setErrors]=useState(()=>location.state?.validationErrors||{})
     const [message,setMessage]=useState(()=>location.state?.draftNotice||'')
     const [saveError,setSaveError]=useState('')
     const [busyAction,setBusyAction]=useState(null)
@@ -360,6 +465,7 @@ function Checkout({data,update,account}) {
     const formRef=useRef(null)
     const saveErrorRef=useRef(null)
     const sold=existing&&Object.values(existing.seats).flatMap((row)=>Object.values(row)).some((seat)=>seat==='booked')
+    const isDraft=existing?.status==='draft'
 
     useEffect(()=>{
       if(saveError){
@@ -367,6 +473,14 @@ function Checkout({data,update,account}) {
         saveErrorRef.current?.focus()
       }
     },[saveError])
+
+    useEffect(()=>{
+      const firstInvalid=Object.keys(errors).find((field)=>errors[field])
+      if(!firstInvalid)return
+      const field=formRef.current?.querySelector(`[name="${firstInvalid}"]`)
+      field?.scrollIntoView?.({behavior:'smooth',block:'center'})
+      field?.focus()
+    },[errors])
 
     if(eventId&&(!existing||existing.organiserId!==account.id))return <Navigate to="/organiser" replace/>
 
@@ -389,11 +503,11 @@ function Checkout({data,update,account}) {
           return draft
         })
         if(status==='draft'){
-          setMessage('Draft saved')
+          setMessage('Draft saved. Publish it when you are ready.')
           setPendingPublish(null)
           if(!eventId){
             setDraftId(event.id)
-            navigate(`/organiser/events/${event.id}`,{replace:true,state:{createdNewEvent:true,draftNotice:'Draft saved'}})
+            navigate(`/organiser/events/${event.id}`,{replace:true,state:{createdNewEvent:true,draftNotice:'Draft saved. Publish it when you are ready.'}})
           }
           return
         }
@@ -409,20 +523,16 @@ function Checkout({data,update,account}) {
 
     const submit=async(status)=>{
       if(saving.current)return
-      const next={}
-      if(!form.title.trim())next.title='Enter a title'
-      if(!form.venue.trim())next.venue='Enter a venue'
-      const eventTime=Date.parse(`${form.date}T${form.time}:00+05:30`)
-      if(!form.date||!form.time||!Number.isFinite(eventTime)||eventTime<=Date.now())next.date='Use a future date and time'
-      if(Number(form.rows)<1||Number(form.rows)>10)next.rows='Use 1 to 10 rows'
-      if(Number(form.perRow)<1||Number(form.perRow)>12)next.perRow='Use 1 to 12 seats'
-      if(!Number.isFinite(Number(form.price))||Number(form.price)<1)next.price='Enter a valid price'
+      const next=validateEventForPublish({
+        title:form.title,
+        venue:form.venue,
+        startsAt:`${form.date}T${form.time}:00+05:30`,
+        rows:form.rows,
+        seatsPerRow:form.perRow,
+        pricePaise:Number(form.price)*100,
+      })
       setErrors(next)
       if(Object.keys(next).length){
-        const firstField=Object.keys(next)[0]
-        const field=formRef.current?.querySelector(`[name="${firstField}"]`)
-        field?.scrollIntoView?.({behavior:'smooth',block:'center'})
-        field?.focus()
         return
       }
 
@@ -480,7 +590,10 @@ function Checkout({data,update,account}) {
 
     return <div className="page event-form-page">
       <Link className="back-link" to="/organiser"><ArrowLeft size={18}/>Dashboard</Link>
-      <h1>{existing?'Edit event':'Create event'}</h1>
+      <div className="event-editor-heading">
+        <h1>{existing?(isDraft?'Edit draft':'Edit event'):'Create event'}</h1>
+        {isDraft&&<span className="event-status-label event-status-draft">Draft</span>}
+      </div>
       {message&&<div className="success-note" role="status" aria-live="polite">{message}</div>}
       {saveError&&<div ref={saveErrorRef} className="error-banner" role="alert" tabIndex="-1">{saveError}</div>}
       <form ref={formRef} className="event-form" onSubmit={(event)=>{event.preventDefault();void submit('draft')}}>
@@ -515,7 +628,18 @@ function Checkout({data,update,account}) {
   }
   function CheckIn({data,update}) {
     const [codeValue,setCodeValue]=useState('');const [result,setResult]=useState('');const video=useRef(null);const scanner=useRef(null);const location=useLocation();useEffect(()=>()=>scanner.current?.stop(),[])
-    const check=async(value)=>{const ticket=data.tickets.find((item)=>item.code===value.trim());if(!ticket){setResult('Not found');return}if(ticket.status==='cancelled'){setResult('Cancelled');return}if(ticket.status==='used'){setResult('Already used');return}const eventId=new URLSearchParams(location.search).get('event')||data.events[0].id;if(ticket.eventId!==eventId){setResult('Wrong event');return}await update((draft)=>{const draftTicket=draft.tickets.find((item)=>item.id===ticket.id);checkInOnce(draftTicket);return draft});setResult('Valid')}
+    const check=async(value)=>{
+      const eventId=new URLSearchParams(location.search).get('event')||data.events.find(isCustomerVisibleEvent)?.id
+      const event=data.events.find((item)=>item.id===eventId)
+      if(!isCustomerVisibleEvent(event)){setResult('Page not found');return}
+      const ticket=data.tickets.find((item)=>item.code===value.trim())
+      if(!ticket){setResult('Not found');return}
+      if(ticket.status==='cancelled'){setResult('Cancelled');return}
+      if(ticket.status==='used'){setResult('Already used');return}
+      if(ticket.eventId!==event.id){setResult('Wrong event');return}
+      await update((draft)=>{const draftTicket=draft.tickets.find((item)=>item.id===ticket.id);checkInOnce(draftTicket);return draft})
+      setResult('Valid')
+    }
     const start=async()=>{if(!window.isSecureContext){setResult('Camera needs localhost or HTTPS. Use manual entry.');return}try{scanner.current=new QrScanner(video.current,(scan)=>{const value=typeof scan==='string'?scan:scan.data;check(value);scanner.current?.stop()},{returnDetailedScanResult:true});await scanner.current.start()}catch{setResult('Camera access was refused or unavailable. Use manual entry.')}}
     return <div className="page checkin-page"><Link className="back-link" to="/organiser"><ArrowLeft size={18}/>Dashboard</Link><h1>Entry scan</h1><div className="checkin-layout"><section className="card camera-card"><video ref={video} muted/><button className="primary-button" onClick={start}>Start camera</button></section><section className="card"><h2>Manual entry</h2><label>Ticket code<input value={codeValue} onChange={(e)=>setCodeValue(e.target.value)}/></label><button className="primary-button" onClick={()=>check(codeValue)}>Check ticket</button>{result&&<div className="scan-result" role="status">{result}</div>}</section></div></div>
   }

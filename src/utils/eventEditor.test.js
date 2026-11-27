@@ -1,5 +1,12 @@
 import { describe, expect, it } from 'vitest'
-import { getEventStartsAt, getIndiaDateTimeInputs, hasEventChanges, upsertEvent } from './eventEditor'
+import {
+  getEventStartsAt,
+  getIndiaDateTimeInputs,
+  hasEventChanges,
+  isCustomerVisibleEvent,
+  upsertEvent,
+  validateEventForPublish,
+} from './eventEditor'
 
 describe('organiser event editor helpers', () => {
   it('updates a first-saved draft instead of appending a duplicate', () => {
@@ -40,5 +47,42 @@ describe('organiser event editor helpers', () => {
     expect(inputs).toEqual({ date: '2026-12-20', time: '18:30' })
     expect(getEventStartsAt(inputs.date, inputs.time, startsAt)).toBe(startsAt)
     expect(getEventStartsAt('2026-12-21', '19:15')).toBe('2026-12-21T13:45:00.000Z')
+  })
+
+  it('requires valid event details and a future date before publishing a draft', () => {
+    const now = Date.parse('2026-11-27T12:00:00.000Z')
+    const incompleteDraft = {
+      title: ' ',
+      venue: '',
+      startsAt: '2026-11-26T13:00:00.000Z',
+      rows: 0,
+      seatsPerRow: 0,
+      pricePaise: 0,
+    }
+
+    expect(validateEventForPublish(incompleteDraft, now)).toEqual({
+      title: 'Enter a title',
+      venue: 'Enter a venue',
+      date: 'Use a future date and time',
+      rows: 'Use 1 to 10 rows',
+      perRow: 'Use 1 to 12 seats',
+      price: 'Enter a valid price',
+    })
+    expect(validateEventForPublish({
+      ...incompleteDraft,
+      title: 'A show',
+      venue: 'A venue',
+      startsAt: '2026-12-20T13:00:00.000Z',
+      rows: 5,
+      seatsPerRow: 8,
+      pricePaise: 20000,
+    }, now)).toEqual({})
+  })
+
+  it('exposes only published events to customer routes and entry scanning', () => {
+    expect(isCustomerVisibleEvent({ status: 'published' })).toBe(true)
+    expect(isCustomerVisibleEvent({ status: 'draft' })).toBe(false)
+    expect(isCustomerVisibleEvent({ status: 'cancelled' })).toBe(false)
+    expect(isCustomerVisibleEvent(undefined)).toBe(false)
   })
 })
