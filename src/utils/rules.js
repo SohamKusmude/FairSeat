@@ -7,7 +7,11 @@ export function cancelRefundPaise(pricePaise) {
 }
 
 export function resaleRefundPaise(pricePaise) {
-  return cancelRefundPaise(pricePaise) + Math.round(pricePaise * 40 / 100)
+  return cancelRefundPaise(pricePaise) + resaleBonusRefundPaise(pricePaise)
+}
+
+export function resaleBonusRefundPaise(pricePaise) {
+  return Math.round(pricePaise * 40 / 100)
 }
 
 export function holdExpiry(heldAt) {

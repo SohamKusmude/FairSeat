@@ -61,3 +61,7 @@ button:disabled{opacity:.55;cursor:not-allowed}.app-shell{min-height:100vh;paddi
   .booking-bar{bottom:calc(max(8px,env(safe-area-inset-bottom)) + 72px)}
   .seat-page{padding-bottom:calc(160px + max(8px,env(safe-area-inset-bottom)))}
 }
+.resume-banner{flex-wrap:wrap}
+.resume-banner .text-button{min-height:32px}
+.app-system-error{margin:8px 16px}
+.refund-item{display:grid;gap:8px;border-top:1px solid var(--input-border);padding-top:8px}

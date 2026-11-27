@@ -1,6 +1,7 @@
 import bcrypt from 'bcryptjs'
 
-export const DEMO_STORAGE_KEY = 'fairseat.demo.v2'
+export const DEMO_DATA_VERSION = 3
+export const DEMO_STORAGE_KEY = `fairseat.demo.v${DEMO_DATA_VERSION}`
 
 function randomCode(prefix = 'FS') {
   const bytes = new Uint8Array(9)
@@ -46,7 +47,7 @@ export function makeSeed(now = new Date()) {
   const customerPassword = bcrypt.hashSync('Demo@1234', 10)
   const organiserPassword = bcrypt.hashSync('Org@12345', 10)
   return {
-    version: 2,
+    version: DEMO_DATA_VERSION,
     accounts: [
       { id: 'customer-1', name: 'Soham Kusmude', email: 'demo@fairseat.test', phone: '9876543210', role: 'customer', passwordHash: customerPassword, reminders: true },
       { id: 'customer-2', name: 'Demo Two', email: 'demo2@fairseat.test', phone: '9876543211', role: 'customer', passwordHash: customerPassword, reminders: true },
@@ -89,7 +90,7 @@ export function loadDemoData() {
       return seed
     }
     const parsed = JSON.parse(raw)
-    if (parsed.version !== 2 || !Array.isArray(parsed.accounts) || !Array.isArray(parsed.events)) throw new Error('Invalid demo data')
+    if (parsed.version !== DEMO_DATA_VERSION || !Array.isArray(parsed.accounts) || !Array.isArray(parsed.events)) throw new Error('Invalid demo data')
     return parsed
   } catch {
     const seed = makeSeed()

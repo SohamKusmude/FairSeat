@@ -1,4 +1,4 @@
-import { Component, useEffect, useRef, useState } from 'react'
+import { Component, useCallback, useEffect, useRef, useState } from 'react'
 import { BrowserRouter, Link, Navigate, Route, Routes, useLocation, useNavigate, useParams } from 'react-router-dom'
 import { ArrowLeft, CalendarDays, Check, ChevronRight, Clock3, MapPin, Moon, Search, Settings as SettingsIcon, Share2, Sun, Ticket, UserRound, X } from 'lucide-react'
 import QRCode from 'qrcode'
@@ -7,8 +7,22 @@ import bcrypt from 'bcryptjs'
 import './App.css'
 import { DEMO_STORAGE_KEY, loadDemoData, resetDemoData, saveDemoData } from './services/demoStore'
 import { feePaise, finalPricePaise, formatPaise } from './utils/money'
-import { canCancel, cancelRefundPaise, holdExpiry, offerExpiry, canOffer, checkInOnce, canChooseSeatCount } from './utils/rules'
+import { canCancel, cancelRefundPaise, holdExpiry, checkInOnce, canChooseSeatCount } from './utils/rules'
 import { createSeatLayout, getSeatRows, isEventSoldOut, sortSeatLabels } from './utils/seatMap'
+import {
+  acceptWaitlistOffer,
+  cancelTicket,
+  completeHold,
+  createSeatHold,
+  getActiveHold,
+  getActiveWaitlistEntry,
+  getTicketRefunds,
+  getTicketRefundTotalPaise,
+  joinWaitlist,
+  leaveWaitlist,
+  processExpiredReservations,
+  releaseHold,
+} from './utils/reservations'
 import {
   getEventStartsAt,
   getIndiaDateTimeInputs,
@@ -39,19 +53,33 @@ function eventMapUrl(existing, venue, city) {
 }
 function useData() {
   const [data, setData] = useState(loadDemoData)
+  const dataRef = useRef(data)
   useEffect(() => {
-    const custom = (event) => setData(event.detail || loadDemoData())
-    const storage = (event) => { if (event.key === DEMO_STORAGE_KEY) setData(loadDemoData()) }
+    const setCurrentData = (next) => {
+      dataRef.current = next
+      setData(next)
+    }
+    const custom = (event) => setCurrentData(event.detail || loadDemoData())
+    const storage = (event) => { if (event.key === DEMO_STORAGE_KEY) setCurrentData(loadDemoData()) }
     window.addEventListener('fairseat-data', custom)
     window.addEventListener('storage', storage)
     return () => { window.removeEventListener('fairseat-data', custom); window.removeEventListener('storage', storage) }
   }, [])
   const update = async (updater) => {
-    const next = updater(structuredClone(data))
+    const next = updater(structuredClone(dataRef.current))
     await saveDemoData(next)
+    dataRef.current = next
     setData(next)
   }
-  return [data, update]
+  const processExpirations = useCallback(async () => {
+    const result = processExpiredReservations(dataRef.current)
+    if (!result.changed) return false
+    await saveDemoData(result.data)
+    dataRef.current = result.data
+    setData(result.data)
+    return true
+  }, [])
+  return [data, update, processExpirations]
 }
 function useTheme() {
   const [choice, setChoice] = useState(() => { try { return localStorage.getItem('theme') || 'system' } catch { return 'system' } })
@@ -86,14 +114,40 @@ class RouteErrorBoundary extends Component {
 }
 
 function Shell() {
-  const [data, update] = useData()
+  const [data, update, processExpirations] = useData()
   const [choice, setChoice] = useTheme()
   const [menu, setMenu] = useState(false)
+  const [reservationError, setReservationError] = useState('')
   const menuRef = useRef(null)
+  const processExpirationsRef = useRef(processExpirations)
+  const processingRef = useRef(false)
   const location = useLocation()
   const navigate = useNavigate()
   const account = data.accounts.find((item) => item.id === data.session?.accountId)
+  const activeHold = account ? getActiveHold(data, account.id) : null
   useEffect(() => setMenu(false), [location.pathname])
+  useEffect(() => {
+    let mounted = true
+    const process = async () => {
+      if (processingRef.current) return
+      processingRef.current = true
+      try {
+        await processExpirationsRef.current()
+        if (mounted) setReservationError('')
+      } catch (error) {
+        const detail = error instanceof Error ? error.message : 'Unknown error'
+        if (mounted) setReservationError(`Reservations could not be updated: ${detail}`)
+      } finally {
+        processingRef.current = false
+      }
+    }
+    void process()
+    const timer = setInterval(() => { void process() }, 1000)
+    return () => {
+      mounted = false
+      clearInterval(timer)
+    }
+  }, [])
   useEffect(() => {
     const outside = (event) => { if (!menuRef.current?.contains(event.target)) setMenu(false) }
     const escape = (event) => { if (event.key === 'Escape') setMenu(false) }
@@ -113,12 +167,21 @@ function Shell() {
         <button className="icon-button" onClick={toggleTheme} aria-label={document.documentElement.dataset.theme === 'dark' ? 'Switch to light mode' : 'Switch to dark mode'}>{document.documentElement.dataset.theme === 'dark' ? <Sun size={19} /> : <Moon size={19} />}</button>
         {account ? <div className="account-menu" ref={menuRef}><button className="avatar" onClick={() => setMenu((value) => !value)} aria-expanded={menu} aria-label="Open account menu">{account.name.split(' ').map((part) => part[0]).join('').slice(0, 2).toUpperCase()}</button>{menu && <div className="account-popover"><strong>{account.name}</strong><Link to="/tickets">My tickets</Link><Link to="/settings">Settings</Link>{account.role === 'organiser' && <Link to="/organiser">Organiser</Link>}<button onClick={async () => { await update((draft) => { draft.session = null; return draft }); navigate('/') }}>Sign out</button></div>}</div> : <Link className="signin-link" to="/signin">Sign in</Link>}
       </header>
-      {account && Object.values(data.holds).find((hold) => hold.accountId===account.id && hold.status !== 'expired') && (
+      {account && activeHold && (
         <div className="resume-banner" role="status">
           <span>Seats are held for checkout.</span>
-          <Link to={`/checkout/${Object.values(data.holds).find((hold)=>hold.accountId===account.id).id}`}>Resume checkout</Link>
+          <Link to={`/checkout/${activeHold.id}`}>Resume checkout</Link>
+          <button className="text-button" onClick={async () => {
+            try {
+              await update((draft) => releaseHold(draft, activeHold.id))
+            } catch (error) {
+              const detail = error instanceof Error ? error.message : 'Unknown error'
+              setReservationError(`Seats could not be released: ${detail}`)
+            }
+          }}>Release seats</button>
         </div>
       )}
+      {reservationError && <div className="error-banner app-system-error" role="alert">{reservationError}</div>}
       <main>
         <RouteErrorBoundary key={`${location.pathname}${location.search}`}>
           <Routes>
@@ -210,11 +273,20 @@ function SeatMap({data,update,account}) {
   }
   const hold=async()=>{
     if(!account){await update((draft)=>{draft.pendingSelection={eventId:event.id,seats:[...selected],from:location.pathname};return draft});navigate('/signin',{state:{from:location.pathname,selection:selected}});return}
+    if(getActiveHold(data,account.id)){
+      setError('You already have seats held. Resume checkout or release them first.')
+      return
+    }
     const unavailable=selected.filter((label)=>event.seats[label[0]][Number(label.slice(1))]!== 'available')
-    if(unavailable.length){setError(`Seat ${unavailable.sort().join(', ')} is no longer free`);setSelected((current)=>current.filter((item)=>!unavailable.includes(item)));return}
+    if(unavailable.length){setError(`Seat ${sortSeatLabels(unavailable).join(', ')} is no longer free`);setSelected((current)=>current.filter((item)=>!unavailable.includes(item)));return}
     const holdId=code('HOLD')
-    await update((draft)=>{const e=draft.events.find((item)=>item.id===event.id);selected.forEach((label)=>{e.seats[label[0]][Number(label.slice(1))]='held'});draft.holds[holdId]={id:holdId,eventId:event.id,accountId:account.id,seats:[...selected],heldAt:new Date().toISOString()};return draft})
-    navigate(`/checkout/${holdId}`)
+    try {
+      await update((draft)=>createSeatHold(draft,{id:holdId,eventId:event.id,accountId:account.id,seats:selected}))
+      navigate(`/checkout/${holdId}`)
+    } catch (holdError) {
+      const detail=holdError instanceof Error?holdError.message:'Unknown error'
+      setError(`Seats could not be held: ${detail}`)
+    }
   }
   const shareEvent=async()=>{
     const url=`${window.location.origin}/events/${event.id}`
@@ -229,7 +301,18 @@ function SeatMap({data,update,account}) {
       <div className="seat-header"><h1>{event.title}</h1><p>{dateLabel(event.startsAt)} · {event.venue}, {event.city}</p></div>
       <div className="event-details"><p>{event.description}</p><p>{event.language} · Age {event.ageLimit}+ · <a href={event.mapUrl} target="_blank" rel="noreferrer">Open map</a></p><p><strong>{formatPaise(finalPricePaise(event.pricePaise))} a seat, fee included</strong></p><Link to="/refund-rules">Read refund rules</Link><button className="text-button" onClick={shareEvent}><Share2 size={16}/>Share event</button>{share&&<p className="share-fallback" role="status">{share}</p>}</div>
       {soldOut?(
-        <div className="sold-out-panel"><strong>Sold out</strong><button className="primary-button" onClick={async()=>{if(!account){navigate('/signin',{state:{from:`/events/${event.id}`}});return}await update((draft)=>{const exists=Object.values(draft.waitlists).some((entry)=>entry.eventId===event.id&&entry.accountId===account.id);if(!exists){const id=code('WAIT');draft.waitlists[id]={id,eventId:event.id,accountId:account.id,status:'waiting',joinedAt:new Date().toISOString()}}return draft});navigate('/tickets')}}>Join waitlist</button></div>
+        <div className="sold-out-panel"><strong>Sold out</strong>{account&&getActiveWaitlistEntry(data,event.id,account.id)
+          ?<p>You already have an active waitlist entry.</p>
+          :<button className="primary-button" onClick={async()=>{
+            if(!account){navigate('/signin',{state:{from:`/events/${event.id}`}});return}
+            try{
+              await update((draft)=>joinWaitlist(draft,{id:code('WAIT'),eventId:event.id,accountId:account.id}))
+              navigate('/tickets')
+            }catch(joinError){
+              const detail=joinError instanceof Error?joinError.message:'Unknown error'
+              setError(`Could not join the waitlist: ${detail}`)
+            }
+          }}>Join waitlist</button>}</div>
       ):(
         <div className="seat-map-card">
           <div className="seat-map-scroll" ref={seatScrollRef}>
@@ -256,19 +339,94 @@ function SeatMap({data,update,account}) {
 }
 
 function Checkout({data,update,account}) {
-    const {holdId}=useParams(); const navigate=useNavigate(); const hold=data.holds[holdId]
-    const [remaining,setRemaining]=useState(''); const [busy,setBusy]=useState(false)
-    useEffect(()=>{
-      if(!hold)return undefined
-      const tick=()=>{const left=holdExpiry(new Date(hold.heldAt)).getTime()-Date.now();if(left<=0){update((draft)=>{const e=draft.events.find((item)=>item.id===hold.eventId);hold.seats.forEach((label)=>{e.seats[label[0]][Number(label.slice(1))]='available'});delete draft.holds[holdId];return draft}).catch(()=>{})}else setRemaining(`${String(Math.floor(left/60000)).padStart(2,'0')}:${String(Math.floor((left%60000)/1000)).padStart(2,'0')}`)}
-      tick();const timer=setInterval(tick,1000);return()=>clearInterval(timer)
-    },[holdId,hold,update])
-    if(!hold)return <Navigate to="/" replace/>; if(!account)return <Navigate to="/signin" replace/>
-    const event=data.events.find((e)=>e.id===hold.eventId); if(!event)return <Navigate to="/" replace/>
-    const ticketPrice=hold.seats.length*event.pricePaise; const fee=hold.seats.length*feePaise(event.pricePaise); const total=ticketPrice+fee
-    const release=async()=>{await update((draft)=>{const e=draft.events.find((item)=>item.id===event.id);hold.seats.forEach((label)=>{e.seats[label[0]][Number(label.slice(1))]='available'});delete draft.holds[holdId];return draft});navigate(`/events/${event.id}`)}
-    const pay=async(success)=>{if(busy)return;if(!success)return;setBusy(true);const bookingId=code('BOOK');await update((draft)=>{const e=draft.events.find((item)=>item.id===event.id);hold.seats.forEach((label)=>{e.seats[label[0]][Number(label.slice(1))]='booked'});draft.bookings[bookingId]={id:bookingId,eventId:event.id,accountId:account.id,seats:[...hold.seats],amountPaise:total,createdAt:new Date().toISOString()};hold.seats.forEach((seat)=>draft.tickets.push({id:code('TKT'),code:code('TKT'),accountId:account.id,eventId:event.id,seat,pricePaise:event.pricePaise,feePaise:feePaise(event.pricePaise),status:'valid',bookingId}));delete draft.holds[holdId];return draft});navigate(`/booking/${bookingId}`)}
-    return <div className="page checkout-page"><Link className="back-link" to={`/events/${event.id}`}><ArrowLeft size={18}/>Back to seats</Link><h1>Checkout</h1><div className="checkout-layout"><section className="card"><h2>Order summary</h2><p>{sortSeatLabels(hold.seats).join(', ')}</p><div className="summary-row"><span>Tickets</span><strong>{formatPaise(ticketPrice)}</strong></div><div className="summary-row muted"><span>5% fee</span><strong>{formatPaise(fee)}</strong></div><div className="tear-line"/><div className="summary-row total"><span>Total</span><strong>{formatPaise(total)}</strong></div></section><section className="card"><h2>Demo payment</h2><p className="hold-timer"><Clock3 size={16}/>Hold expires in {remaining}</p><div className="cancel-rule"><strong>Cancellation refund</strong><p>Cancel until 6 hours before the show. 50% of the ticket price; the fee is not returned.</p></div><button className="primary-button" disabled={busy} onClick={()=>pay(true)}>{busy?'Processing…':'Simulate successful payment'}</button><button className="secondary-button full" onClick={()=>pay(false)}>Simulate failed payment</button><button className="text-button" onClick={release}>Release seats</button></section></div></div>
+  const {holdId}=useParams()
+  const navigate=useNavigate()
+  const hold=data.holds[holdId]
+  const [now,setNow]=useState(Date.now)
+  const [busy,setBusy]=useState(false)
+  const [paymentError,setPaymentError]=useState('')
+  useEffect(()=>{
+    const timer=setInterval(()=>setNow(Date.now()),1000)
+    return ()=>clearInterval(timer)
+  },[])
+
+  if(!hold)return <Navigate to="/" replace/>
+  if(!account)return <Navigate to="/signin" replace/>
+  if(hold.accountId!==account.id)return <Navigate to="/" replace/>
+  if(hold.status==='paid')return <Navigate to={`/booking/${hold.bookingId}`} replace/>
+  if(hold.status==='released')return <Navigate to={`/events/${hold.eventId}`} state={{eventNotice:'Your seats were released'}} replace/>
+  const expiresAt=holdExpiry(new Date(hold.heldAt)).getTime()
+  if(hold.status==='expired'||!Number.isFinite(expiresAt)||expiresAt<=now){
+    return <Navigate to={`/events/${hold.eventId}`} state={{eventNotice:'Your hold expired'}} replace/>
+  }
+  const event=data.events.find((item)=>item.id===hold.eventId)
+  if(!event)return <Navigate to="/" replace/>
+
+  const seconds=Math.max(0,Math.ceil((expiresAt-now)/1000))
+  const remaining=`${String(Math.floor(seconds/60)).padStart(2,'0')}:${String(seconds%60).padStart(2,'0')}`
+  const ticketPrice=hold.seats.length*event.pricePaise
+  const fee=hold.seats.length*feePaise(event.pricePaise)
+  const total=ticketPrice+fee
+  const release=async()=>{
+    try{
+      await update((draft)=>releaseHold(draft,holdId))
+      navigate(`/events/${event.id}`)
+    }catch(error){
+      const detail=error instanceof Error?error.message:'Unknown error'
+      setPaymentError(`Seats could not be released: ${detail}`)
+    }
+  }
+  const pay=async(success)=>{
+    if(busy||!success)return
+    if(Date.now()>=expiresAt){
+      navigate(`/events/${event.id}`,{replace:true,state:{eventNotice:'Your hold expired'}})
+      return
+    }
+    setBusy(true)
+    setPaymentError('')
+    const bookingId=code('BOOK')
+    const orderedSeats=sortSeatLabels(hold.seats)
+    const tickets=orderedSeats.map(()=>({id:code('TKT'),code:code('TKT')}))
+    try{
+      await update((draft)=>completeHold(draft,{
+        holdId,
+        accountId:account.id,
+        bookingId,
+        tickets,
+        resaleRefundId:code('REF'),
+      }))
+      navigate(`/booking/${bookingId}`)
+    }catch(error){
+      const detail=error instanceof Error?error.message:'Unknown error'
+      setPaymentError(`Payment could not be completed: ${detail}`)
+    }finally{
+      setBusy(false)
+    }
+  }
+
+  return <div className="page checkout-page">
+    <Link className="back-link" to={`/events/${event.id}`}><ArrowLeft size={18}/>Back to seats</Link>
+    <h1>Checkout</h1>
+    <div className="checkout-layout">
+      <section className="card">
+        <h2>Order summary</h2>
+        <p>{sortSeatLabels(hold.seats).join(', ')}</p>
+        <div className="summary-row"><span>Tickets</span><strong>{formatPaise(ticketPrice)}</strong></div>
+        <div className="summary-row muted"><span>5% fee</span><strong>{formatPaise(fee)}</strong></div>
+        <div className="tear-line"/>
+        <div className="summary-row total"><span>Total</span><strong>{formatPaise(total)}</strong></div>
+      </section>
+      <section className="card">
+        <h2>Demo payment</h2>
+        <p className="hold-timer"><Clock3 size={16}/>Hold expires in {remaining}</p>
+        <div className="cancel-rule"><strong>Cancellation refund</strong><p>Cancel until 6 hours before the show. 50% of the ticket price; the fee is not returned.</p></div>
+        {paymentError&&<div className="error-banner" role="alert">{paymentError}</div>}
+        <button className="primary-button" disabled={busy} onClick={()=>pay(true)}>{busy?'Processing…':'Simulate successful payment'}</button>
+        <button className="secondary-button full" disabled={busy} onClick={()=>pay(false)}>Simulate failed payment</button>
+        <button className="text-button" disabled={busy} onClick={release}>Release seats</button>
+      </section>
+    </div>
+  </div>
   }
 
   function QR({value,compact=false}) {
@@ -310,13 +468,17 @@ function Checkout({data,update,account}) {
 
   function Tickets({data,update,account}) {
     const [tab,setTab]=useState('upcoming'); const navigate=useNavigate()
-    useEffect(()=>{const timer=setInterval(()=>{update((draft)=>{for(const entry of Object.values(draft.waitlists)){if(entry.status==='offered'&&entry.offerUntil&&new Date(entry.offerUntil).getTime()<=Date.now()){entry.status='expired';const event=draft.events.find((e)=>e.id===entry.eventId);if(event&&entry.seat){const next=Object.values(draft.waitlists).filter((w)=>w.eventId===entry.eventId&&w.status==='waiting').sort((a,b)=>a.joinedAt.localeCompare(b.joinedAt))[0];if(next&&canOffer(new Date(event.startsAt),new Date())){next.status='offered';next.offeredAt=new Date().toISOString();next.offerUntil=offerExpiry(new Date(next.offeredAt)).toISOString();next.seat=entry.seat;event.seats[entry.seat[0]][Number(entry.seat.slice(1))]='offered'}else event.seats[entry.seat[0]][Number(entry.seat.slice(1))]='available'}}}return draft}).catch(()=>{})},1000);return()=>clearInterval(timer)},[update])
+    const [now,setNow]=useState(Date.now)
+    const [waitlistError,setWaitlistError]=useState('')
+    useEffect(()=>{const timer=setInterval(()=>setNow(Date.now()),1000);return()=>clearInterval(timer)},[])
     if(!account)return <div className="page empty-state"><Ticket size={32}/><h1>Sign in to see tickets</h1><button className="primary-button" onClick={()=>navigate('/signin')}>Sign in</button></div>
-    const now=Date.now(); const owned=data.tickets.filter((t)=>t.accountId===account.id); const upcoming=owned.filter((t)=>{const e=t.eventId==='past-monsoon'?data.pastEvent:data.events.find((item)=>item.id===t.eventId);return t.status!=='past'&&e&&new Date(e.startsAt).getTime()>=now});const past=owned.filter((t)=>t.status==='past'||t.status==='used'||t.status==='cancelled')
+    const owned=data.tickets.filter((t)=>t.accountId===account.id); const upcoming=owned.filter((t)=>{const e=t.eventId==='past-monsoon'?data.pastEvent:data.events.find((item)=>item.id===t.eventId);return t.status!=='past'&&e&&new Date(e.startsAt).getTime()>=now});const past=owned.filter((t)=>t.status==='past'||t.status==='used'||t.status==='cancelled')
+    const activeHold=getActiveHold(data,account.id)
     const waitlist=Object.values(data.waitlists).filter((entry)=>entry.accountId===account.id)
     return (
       <div className="page tickets-page">
         <h1>My tickets</h1>
+        {waitlistError&&<div className="error-banner" role="alert">{waitlistError}</div>}
         <div className="tabs" role="tablist">
           {[['upcoming','Upcoming'],['past','Past'],['waitlist','Waitlist']].map(([value,label]) =>
             <button key={value} role="tab" aria-selected={tab===value} className={tab===value?'active':''} onClick={()=>setTab(value)}>{label}</button>)}
@@ -324,26 +486,40 @@ function Checkout({data,update,account}) {
         {tab==='waitlist' ? (
           waitlist.length ? waitlist.map((entry)=>{
             const event=data.events.find((e)=>e.id===entry.eventId)
-            const left=entry.offerUntil?new Date(entry.offerUntil).getTime()-Date.now():0
+            const left=entry.offerUntil?new Date(entry.offerUntil).getTime()-now:0
+            const seconds=Math.max(0,Math.ceil(left/1000))
+            const countdown=`${String(Math.floor(seconds/60)).padStart(2,'0')}:${String(seconds%60).padStart(2,'0')}`
             return (
               <article className="card waitlist-card" key={entry.id}>
                 <span className="status-pill">{entry.status}</span>
-                <h2>{event.title}</h2>
-                <p>{dateLabel(event.startsAt)}</p>
+                <h2>{event?.title||'Event unavailable'}</h2>
+                {event&&<p>{dateLabel(event.startsAt)}</p>}
                 {entry.status==='offered' ? (
                   <>
-                    <p>Offer ends in {Math.max(0,Math.ceil(left/1000))} seconds</p>
-                    <button className="primary-button" onClick={async()=>{
-                      const holdId=code('OFFER')
-                      await update((draft)=>{
-                        draft.holds[holdId]={id:holdId,eventId:event.id,accountId:account.id,seats:[entry.seat],heldAt:new Date().toISOString(),rescueTicketId:entry.rescueTicketId}
-                        draft.waitlists[entry.id].status='bought'
-                        return draft
-                      })
-                      navigate(`/checkout/${holdId}`)
-                    }}>Accept offer</button>
+                    <p>Offer ends in {countdown}</p>
+                    {activeHold
+                      ?<p>Resume or release your current hold before accepting this offer.</p>
+                      :<button className="primary-button" onClick={async()=>{
+                        const holdId=code('OFFER')
+                        try{
+                          await update((draft)=>acceptWaitlistOffer(draft,{entryId:entry.id,holdId,accountId:account.id}))
+                          navigate(`/checkout/${holdId}`)
+                        }catch(error){
+                          const detail=error instanceof Error?error.message:'Unknown error'
+                          setWaitlistError(`Offer could not be accepted: ${detail}`)
+                        }
+                      }}>Accept offer</button>}
                   </>
-                ) : <button className="secondary-button" onClick={()=>update((draft)=>{draft.waitlists[entry.id].status='left';return draft})}>Leave waitlist</button>}
+                ) : null}
+                {['waiting','offered'].includes(entry.status)&&<button className="secondary-button" onClick={async()=>{
+                  try{
+                    await update((draft)=>leaveWaitlist(draft,entry.id))
+                    setWaitlistError('')
+                  }catch(error){
+                    const detail=error instanceof Error?error.message:'Unknown error'
+                    setWaitlistError(`Waitlist entry could not be left: ${detail}`)
+                  }
+                }}>Leave waitlist</button>}
               </article>
             )
           }) : <div className="empty-state"><Clock3 size={32}/><h2>No waitlist entries</h2></div>
@@ -358,14 +534,36 @@ function Checkout({data,update,account}) {
   }
 
   function TicketDetail({data,update,account}) {
-    const {id}=useParams(); const ticket=data.tickets.find((t)=>t.id===id); const navigate=useNavigate(); const [confirm,setConfirm]=useState(false)
+    const {id}=useParams(); const ticket=data.tickets.find((t)=>t.id===id); const navigate=useNavigate(); const [confirm,setConfirm]=useState(false);const [actionError,setActionError]=useState('')
     if(!ticket)return <Navigate to="/tickets" replace/>; if(!account||ticket.accountId!==account.id)return <Navigate to="/tickets" replace/>
     const event=ticket.eventId==='past-monsoon'?data.pastEvent:data.events.find((e)=>e.id===ticket.eventId)
-    const refund=Object.values(data.refunds).find((r)=>r.ticketId===ticket.id)
-    const cancel=async()=>{await update((draft)=>{const t=draft.tickets.find((item)=>item.id===ticket.id);t.status='cancelled';const e=draft.events.find((item)=>item.id===ticket.eventId);if(e)e.seats[ticket.seat[0]][Number(ticket.seat.slice(1))]='available';const rid=code('REF');draft.refunds[rid]={id:rid,ticketId:ticket.id,reason:'cancel',amountPaise:cancelRefundPaise(ticket.pricePaise),status:'queued',promisedBy:new Date(Date.now()+604800000).toISOString(),requestedAt:new Date().toISOString()};if(e){const waiter=Object.values(draft.waitlists).filter((w)=>w.eventId===ticket.eventId&&w.status==='waiting').sort((a,b)=>a.joinedAt.localeCompare(b.joinedAt))[0];if(waiter&&canOffer(new Date(e.startsAt),new Date())){waiter.status='offered';waiter.offeredAt=new Date().toISOString();waiter.offerUntil=offerExpiry(new Date(waiter.offeredAt)).toISOString();waiter.seat=ticket.seat;waiter.rescueTicketId=ticket.id;e.seats[ticket.seat[0]][Number(ticket.seat.slice(1))]='offered'}}return draft});setConfirm(false)}
-    const advance=async()=>{await update((draft)=>{const r=draft.refunds[refund.id];r.status=r.status==='queued'?'sent':r.status==='sent'?'done':'done';return draft})}
+    const refunds=getTicketRefunds(data,ticket.id)
+    const refundTotal=getTicketRefundTotalPaise(data,ticket.id)
+    const cancel=async()=>{
+      try{
+        await update((draft)=>cancelTicket(draft,{ticketId:ticket.id,refundId:code('REF')}))
+        setConfirm(false)
+        setActionError('')
+      }catch(error){
+        const detail=error instanceof Error?error.message:'Unknown error'
+        setActionError(`Ticket could not be cancelled: ${detail}`)
+      }
+    }
+    const advance=async(refundId)=>{
+      try{
+        await update((draft)=>{
+          const current=draft.refunds[refundId]
+          if(!current)throw new Error('Refund could not be found')
+          current.status=current.status==='queued'?'sent':current.status==='sent'?'done':'done'
+          return draft
+        })
+      }catch(error){
+        const detail=error instanceof Error?error.message:'Unknown error'
+        setActionError(`Refund status could not be updated: ${detail}`)
+      }
+    }
     const calendar=()=>{const start=new Date(event.startsAt).toISOString().replace(/[-:]/g,'').replace('.000Z','Z');const end=new Date(new Date(event.startsAt).getTime()+7200000).toISOString().replace(/[-:]/g,'').replace('.000Z','Z');const text=`BEGIN:VCALENDAR\nVERSION:2.0\nBEGIN:VEVENT\nSUMMARY:${event.title}\nLOCATION:${event.venue}, ${event.city}\nDTSTART:${start}\nDTEND:${end}\nEND:VEVENT\nEND:VCALENDAR`;const url=URL.createObjectURL(new Blob([text],{type:'text/calendar'}));const a=document.createElement('a');a.href=url;a.download=`${event.title}.ics`;a.click();URL.revokeObjectURL(url)}
-    return <div className="page ticket-detail-page"><Link className="back-link" to="/tickets"><ArrowLeft size={18}/>My tickets</Link><div className="detail-layout"><TicketStub ticket={ticket} event={event}/><aside className="card"><h2>Receipt</h2><div className="summary-row"><span>Ticket</span><strong>{formatPaise(ticket.pricePaise)}</strong></div><div className="summary-row muted"><span>Fee</span><strong>{formatPaise(ticket.feePaise)}</strong></div><div className="tear-line"/><div className="summary-row total"><span>Paid</span><strong>{formatPaise(ticket.pricePaise+ticket.feePaise)}</strong></div>{refund&&<div className="refund-status"><strong>{formatPaise(refund.amountPaise)} · {refund.status}</strong><span>Promised {dateLabel(refund.promisedBy).split(' · ')[0]}</span><button className="secondary-button" onClick={advance}>Advance refund status</button></div>}{ticket.status==='valid'&&(canCancel(new Date(event.startsAt),new Date())?<button className="danger-button" onClick={()=>setConfirm(true)}>Cancel ticket</button>:<p className="field-error">Cancellation closes 6 hours before the show.</p>)}</aside></div>{confirm&&<div className="dialog-backdrop"><div className="dialog" role="dialog" aria-modal="true"><h2>Cancel seat {ticket.seat}?</h2><p>You receive {formatPaise(cancelRefundPaise(ticket.pricePaise))}. The fee is not returned.</p><button className="danger-button" onClick={cancel}>Confirm cancellation</button><button className="secondary-button" onClick={()=>setConfirm(false)}>Keep ticket</button></div></div>}<div className="ticket-actions"><button className="secondary-button" onClick={calendar}>Add to calendar</button><button className="secondary-button" onClick={()=>window.print()}>Download or print</button></div></div>
+    return <div className="page ticket-detail-page"><Link className="back-link" to="/tickets"><ArrowLeft size={18}/>My tickets</Link>{actionError&&<div className="error-banner" role="alert">{actionError}</div>}<div className="detail-layout"><TicketStub ticket={ticket} event={event}/><aside className="card"><h2>Receipt</h2><div className="summary-row"><span>Ticket</span><strong>{formatPaise(ticket.pricePaise)}</strong></div><div className="summary-row muted"><span>Fee</span><strong>{formatPaise(ticket.feePaise)}</strong></div><div className="tear-line"/><div className="summary-row total"><span>Paid</span><strong>{formatPaise(ticket.pricePaise+ticket.feePaise)}</strong></div>{refunds.length>0&&<div className="refund-status"><strong>Total refunded {formatPaise(refundTotal)}</strong>{refunds.map((refund)=><div className="refund-item" key={refund.id}><strong>{refund.label||refund.reason} · {formatPaise(refund.amountPaise)} · {refund.status}</strong><span>Promised {dateLabel(refund.promisedBy).split(' · ')[0]}</span><button className="secondary-button" onClick={()=>advance(refund.id)}>Advance refund status</button></div>)}</div>}{ticket.status==='valid'&&(canCancel(new Date(event.startsAt),new Date())?<button className="danger-button" onClick={()=>setConfirm(true)}>Cancel ticket</button>:<p className="field-error">Cancellation closes 6 hours before the show.</p>)}</aside></div>{confirm&&<div className="dialog-backdrop"><div className="dialog" role="dialog" aria-modal="true"><h2>Cancel seat {ticket.seat}?</h2><p>You receive {formatPaise(cancelRefundPaise(ticket.pricePaise))}. The fee is not returned.</p><button className="danger-button" onClick={cancel}>Confirm cancellation</button><button className="secondary-button" onClick={()=>setConfirm(false)}>Keep ticket</button></div></div>}<div className="ticket-actions"><button className="secondary-button" onClick={calendar}>Add to calendar</button><button className="secondary-button" onClick={()=>window.print()}>Download or print</button></div></div>
   }
 
   function Settings({data,update,account,choice,setChoice}) {
