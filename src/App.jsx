@@ -1,0 +1,341 @@
+import { useEffect, useRef, useState } from 'react'
+import { BrowserRouter, Link, Navigate, Route, Routes, useLocation, useNavigate, useParams } from 'react-router-dom'
+import { ArrowLeft, CalendarDays, Check, ChevronRight, Clock3, MapPin, Moon, Search, Settings as SettingsIcon, Share2, Sun, Ticket, UserRound, X } from 'lucide-react'
+import QRCode from 'qrcode'
+import QrScanner from 'qr-scanner'
+import bcrypt from 'bcryptjs'
+import './App.css'
+import { loadDemoData, resetDemoData, saveDemoData } from './services/demoStore'
+import { feePaise, finalPricePaise, formatPaise } from './utils/money'
+import { canCancel, cancelRefundPaise, holdExpiry, offerExpiry, canOffer, checkInOnce, canChooseSeatCount } from './utils/rules'
+
+const DATA_KEY = 'fairseat.demo.v1'
+function code(prefix) {
+  const bytes = new Uint8Array(12)
+  crypto.getRandomValues(bytes)
+  return `${prefix}-${Array.from(bytes, (b) => b.toString(16).padStart(2, '0')).join('').slice(0, 16).toUpperCase()}`
+}
+function dateLabel(iso) {
+  const d = new Date(iso)
+  const weekday = new Intl.DateTimeFormat('en-IN', { weekday: 'short', timeZone: 'Asia/Kolkata' }).format(d)
+  const day = new Intl.DateTimeFormat('en-IN', { day: 'numeric', timeZone: 'Asia/Kolkata' }).format(d)
+  const month = new Intl.DateTimeFormat('en-IN', { month: 'short', timeZone: 'Asia/Kolkata' }).format(d)
+  let time = new Intl.DateTimeFormat('en-IN', { hour: 'numeric', minute: '2-digit', hour12: true, timeZone: 'Asia/Kolkata' }).format(d)
+  time = time.replace(/\s?am/i, ' AM').replace(/\s?pm/i, ' PM')
+  return `${weekday}, ${day} ${month} · ${time}`
+}
+function useData() {
+  const [data, setData] = useState(loadDemoData)
+  useEffect(() => {
+    const custom = (event) => setData(event.detail || loadDemoData())
+    const storage = (event) => { if (event.key === DATA_KEY) setData(loadDemoData()) }
+    window.addEventListener('fairseat-data', custom)
+    window.addEventListener('storage', storage)
+    return () => { window.removeEventListener('fairseat-data', custom); window.removeEventListener('storage', storage) }
+  }, [])
+  const update = async (updater) => {
+    const next = updater(structuredClone(data))
+    await saveDemoData(next)
+    setData(next)
+  }
+  return [data, update]
+}
+function useTheme() {
+  const [choice, setChoice] = useState(() => { try { return localStorage.getItem('theme') || 'system' } catch { return 'system' } })
+  useEffect(() => {
+    let applied = choice
+    if (choice === 'system') {
+      applied = matchMedia('(prefers-color-scheme: dark)').matches ? 'dark' : 'light'
+      try { localStorage.removeItem('theme') } catch {}
+    } else { try { localStorage.setItem('theme', choice) } catch {} }
+    document.documentElement.dataset.theme = applied
+  }, [choice])
+  return [choice, setChoice]
+}
+
+function Shell() {
+  const [data, update] = useData()
+  const [choice, setChoice] = useTheme()
+  const [menu, setMenu] = useState(false)
+  const menuRef = useRef(null)
+  const location = useLocation()
+  const navigate = useNavigate()
+  const account = data.accounts.find((item) => item.id === data.session?.accountId)
+  useEffect(() => setMenu(false), [location.pathname])
+  useEffect(() => {
+    const outside = (event) => { if (!menuRef.current?.contains(event.target)) setMenu(false) }
+    const escape = (event) => { if (event.key === 'Escape') setMenu(false) }
+    document.addEventListener('pointerdown', outside)
+    document.addEventListener('keydown', escape)
+    return () => { document.removeEventListener('pointerdown', outside); document.removeEventListener('keydown', escape) }
+  }, [])
+  const toggleTheme = () => setChoice(document.documentElement.dataset.theme === 'dark' ? 'light' : 'dark')
+  return (
+    <div className="app-shell">
+      <header className="shared-header">
+        <Link className="brand-link" to="/" aria-label="FairSeat home">
+          <picture><source media="(prefers-color-scheme: dark)" srcSet="/logo-dark.svg" /><img src="/logo.svg" alt="FairSeat" onError={(event) => { event.currentTarget.style.display = 'none' }} /></picture>
+          <span className="brand-fallback">fairseat</span>
+        </Link>
+        <nav className="desktop-nav"><Link to="/">Events</Link><Link to="/tickets">My tickets</Link><Link to="/settings">Settings</Link>{account?.role === 'organiser' && <Link to="/organiser">Organiser</Link>}</nav>
+        <button className="icon-button" onClick={toggleTheme} aria-label={document.documentElement.dataset.theme === 'dark' ? 'Switch to light mode' : 'Switch to dark mode'}>{document.documentElement.dataset.theme === 'dark' ? <Sun size={19} /> : <Moon size={19} />}</button>
+        {account ? <div className="account-menu" ref={menuRef}><button className="avatar" onClick={() => setMenu((value) => !value)} aria-expanded={menu} aria-label="Open account menu">{account.name.split(' ').map((part) => part[0]).join('').slice(0, 2).toUpperCase()}</button>{menu && <div className="account-popover"><strong>{account.name}</strong><Link to="/tickets">My tickets</Link><Link to="/settings">Settings</Link>{account.role === 'organiser' && <Link to="/organiser">Organiser</Link>}<button onClick={async () => { await update((draft) => { draft.session = null; return draft }); navigate('/') }}>Sign out</button></div>}</div> : <Link className="signin-link" to="/signin">Sign in</Link>}
+      </header>
+      {account && Object.values(data.holds).find((hold) => hold.accountId===account.id && hold.status !== 'expired') && (
+        <div className="resume-banner" role="status">
+          <span>Seats are held for checkout.</span>
+          <Link to={`/checkout/${Object.values(data.holds).find((hold)=>hold.accountId===account.id).id}`}>Resume checkout</Link>
+        </div>
+      )}
+      <main>
+        <Routes>
+          <Route path="/" element={<Home data={data} update={update} />} />
+          <Route path="/events/:id" element={<SeatMap data={data} update={update} account={account} />} />
+          <Route path="/checkout/:holdId" element={<Checkout data={data} update={update} account={account} />} />
+          <Route path="/booking/:id" element={<Booking data={data} />} />
+          <Route path="/tickets" element={<Tickets data={data} update={update} account={account} />} />
+          <Route path="/tickets/:id" element={<TicketDetail data={data} update={update} account={account} />} />
+          <Route path="/settings" element={<Settings data={data} update={update} account={account} choice={choice} setChoice={setChoice} />} />
+          <Route path="/signin" element={<Auth data={data} update={update} mode="signin" />} />
+          <Route path="/register" element={<Auth data={data} update={update} mode="register" />} />
+          <Route path="/forgot-password" element={<Forgot data={data} update={update} />} />
+          <Route path="/reset-password" element={<Reset data={data} update={update} />} />
+          <Route path="/help" element={<Policy type="help" reset={() => resetDemoData()} />} />
+          <Route path="/terms" element={<Policy type="terms" />} />
+          <Route path="/privacy" element={<Policy type="privacy" />} />
+          <Route path="/refund-rules" element={<Policy type="refund" />} />
+          <Route path="/organiser" element={<OrganiserGuard account={account}><Organiser data={data} account={account} /></OrganiserGuard>} />
+          <Route path="/organiser/events/new" element={<OrganiserGuard account={account}><EventEditor data={data} update={update} account={account} /></OrganiserGuard>} />
+          <Route path="/organiser/events/:id" element={<OrganiserGuard account={account}><EventEditor data={data} update={update} account={account} /></OrganiserGuard>} />
+          <Route path="/organiser/checkin" element={<OrganiserGuard account={account}><CheckIn data={data} update={update} /></OrganiserGuard>} />
+          <Route path="*" element={<NotFound />} />
+        </Routes>
+      </main>
+      <nav className="mobile-nav" aria-label="Primary navigation"><Link to="/" className={location.pathname === '/' ? 'active' : ''}><CalendarDays size={20} /><span>Events</span></Link><Link to="/tickets" className={location.pathname.startsWith('/tickets') ? 'active' : ''}><Ticket size={20} /><span>My tickets</span></Link><Link to="/settings" className={location.pathname === '/settings' ? 'active' : ''}><SettingsIcon size={20} /><span>Settings</span></Link></nav>
+      <div className="demo-note">Demo data: these shows are not real</div>
+    </div>
+  )
+}
+
+function Home({ data, update }) {
+  const [query,setQuery]=useState('')
+  const [chip,setChip]=useState('All events')
+  const [city,setCity]=useState(()=>{try{return localStorage.getItem('fairseat.city')||'All cities'}catch{return'All cities'}})
+  const [venue,setVenue]=useState(()=>{try{return localStorage.getItem('fairseat.venue')||'All venues'}catch{return'All venues'}})
+  const now=new Date()
+  const venues=[...new Set(data.events.filter((e)=>e.status==='published'&&(city==='All cities'||e.city===city)).map((e)=>e.venue))]
+  const shown=data.events.filter((e)=>{
+    if(e.status!=='published'||new Date(e.startsAt)<=now)return false
+    if(!`${e.title} ${e.venue} ${e.city}`.toLowerCase().includes(query.toLowerCase()))return false
+    if(city!=='All cities'&&e.city!==city)return false
+    if(venue!=='All venues'&&e.venue!==venue)return false
+    if(chip==='Theatre'&&e.type!=='Theatre')return false
+    if(chip==='Music'&&e.type!=='Music')return false
+    if(chip==='This week'&&new Date(e.startsAt)>new Date(now.getTime()+7*86400000))return false
+    return true
+  })
+  const clear=()=>{setQuery('');setChip('All events');setCity('All cities');setVenue('All venues');try{localStorage.removeItem('fairseat.city');localStorage.removeItem('fairseat.venue')}catch{}}
+  return <div className="page home-page"><div className="location-row"><div><span className="eyebrow">Discover local shows</span><h1>Find your next show</h1></div><label className="city-picker">City<select value={city} onChange={(e)=>{setCity(e.target.value);setVenue('All venues');try{localStorage.setItem('fairseat.city',e.target.value);localStorage.setItem('fairseat.venue','All venues')}catch{}}}><option>All cities</option><option>Pune</option><option>Mumbai</option></select></label></div>
+    <label className="search-box"><Search size={18}/><span className="sr-only">Search events</span><input value={query} onChange={(e)=>setQuery(e.target.value)} placeholder="Search events, venues or cities"/></label>
+    <div className="filter-row">{['All events','This week','Theatre','Music'].map((label)=><button key={label} className={chip===label?'filter active':'filter'} aria-pressed={chip===label} onClick={()=>setChip(label)}>{label}</button>)}<label className="venue-filter">Venue<select value={venue} onChange={(e)=>{setVenue(e.target.value);try{localStorage.setItem('fairseat.venue',e.target.value)}catch{}}}><option>All venues</option>{venues.map((item)=><option key={item}>{item}</option>)}</select></label></div>
+    {shown.length?<div className="event-grid">{shown.map((e)=>{const sold=Object.values(e.seats).every((row)=>Object.values(row).every((s)=>s==='booked'));return <Link key={e.id} className={`event-card ${e.type.toLowerCase()}`} to={`/events/${e.id}`}><div className="event-art"><span className="category">{e.type}</span><div className={`artwork ${e.type.toLoweredCase?.()||e.type.toLowerCase()}`}><i/><i/><i/></div></div><div className="event-content"><div><h2>{e.title}</h2><p><CalendarDays size={15}/>{dateLabel(e.startsAt)}</p><p><MapPin size={15}/>{e.venue}, {e.city}</p></div><div className="event-price"><span>{sold?'Sold out':'from'}</span><strong>{formatPaise(finalPricePaise(e.pricePaise))}</strong></div></div></Link>})}</div>:<div className="empty-state"><CalendarDays size={32}/><h2>No shows found</h2><p>Try another city, venue or filter.</p><button className="primary-button" onClick={clear}>Clear filters</button></div>}
+  </div>
+}
+
+function SeatMap({data,update,account}) {
+  const {id}=useParams(); const navigate=useNavigate(); const location=useLocation()
+  const event=[...data.events,data.pastEvent].find((e)=>e.id===id)
+  const [selected,setSelected]=useState(()=>data.pendingSelection?.eventId===id?data.pendingSelection.seats:[]); const [error,setError]=useState(''); const [share,setShare]=useState('')
+  if(!event)return <Navigate to="/404" replace/>
+  const sold=Object.values(event.seats).every((row)=>Object.values(row).every((s)=>s==='booked'))
+  const toggle=(row,number)=>{
+    const label=`${row}${number}`; const state=event.seats[row][number]
+    if(state==='held'||state==='booked'||state==='offered')return
+    setSelected((current)=>{
+      if(current.includes(label))return current.filter((item)=>item!==label)
+      if(!canChooseSeatCount(current.length+1)){setError('You can choose up to 6 seats');return current}
+      return [...current,label].sort()
+    })
+  }
+  const hold=async()=>{
+    if(!account){await update((draft)=>{draft.pendingSelection={eventId:event.id,seats:[...selected],from:location.pathname};return draft});navigate('/signin',{state:{from:location.pathname,selection:selected}});return}
+    const unavailable=selected.filter((label)=>event.seats[label[0]][Number(label.slice(1))]!== 'available')
+    if(unavailable.length){setError(`Seat ${unavailable.sort().join(', ')} is no longer free`);setSelected((current)=>current.filter((item)=>!unavailable.includes(item)));return}
+    const holdId=code('HOLD')
+    await update((draft)=>{const e=draft.events.find((item)=>item.id===event.id);selected.forEach((label)=>{e.seats[label[0]][Number(label.slice(1))]='held'});draft.holds[holdId]={id:holdId,eventId:event.id,accountId:account.id,seats:[...selected],heldAt:new Date().toISOString()};return draft})
+    navigate(`/checkout/${holdId}`)
+  }
+  const shareEvent=async()=>{
+    const url=`${window.location.origin}/events/${event.id}`
+    if(navigator.share){try{await navigator.share({title:event.title,text:`${event.title} at ${event.venue}`,url});return}catch(error){if(error?.name==='AbortError')return}}
+    try{await navigator.clipboard.writeText(url);setShare('Link copied')}catch{setShare(url)}
+  }
+  const soldOut=sold
+  const total=selected.reduce((sum)=>sum+finalPricePaise(event.pricePaise),0)
+  return (
+    <div className="page seat-page">
+      <Link className="back-link" to="/"><ArrowLeft size={18}/>Events</Link>
+      <div className="seat-header"><h1>{event.title}</h1><p>{dateLabel(event.startsAt)} · {event.venue}, {event.city}</p></div>
+      <div className="event-details"><p>{event.description}</p><p>{event.language} · Age {event.ageLimit}+ · <a href={event.mapUrl} target="_blank" rel="noreferrer">Open map</a></p><p><strong>{formatPaise(finalPricePaise(event.pricePaise))} a seat, fee included</strong></p><Link to="/refund-rules">Read refund rules</Link><button className="text-button" onClick={shareEvent}><Share2 size={16}/>Share event</button>{share&&<p className="share-fallback" role="status">{share}</p>}</div>
+      {soldOut?(
+        <div className="sold-out-panel"><strong>Sold out</strong><button className="primary-button" onClick={async()=>{if(!account){navigate('/signin',{state:{from:`/events/${event.id}`}});return}await update((draft)=>{const exists=Object.values(draft.waitlists).some((entry)=>entry.eventId===event.id&&entry.accountId===account.id);if(!exists){const id=code('WAIT');draft.waitlists[id]={id,eventId:event.id,accountId:account.id,status:'waiting',joinedAt:new Date().toISOString()}}return draft});navigate('/tickets')}}>Join waitlist</button></div>
+      ):(
+        <div className="seat-map-card"><div className="stage">Stage</div><div className="seat-map" role="grid">{['A','B','C','D','E'].map((row)=><div className="seat-row" key={row}><span>{row}</span>{[1,2,3,4,5,6,7,8].map((number)=>{const label=`${row}${number}`;const state=selected.includes(label)?'selected':event.seats[row][number];return <button key={label} className={`seat ${state}`} aria-label={`Seat ${label}, ${state}`} disabled={state==='held'||state==='booked'||state==='offered'} onClick={()=>toggle(row,number)}>{state==='selected'?<Check size={15}/>:state==='held'?<Clock3 size={13}/>:state==='booked'||state==='offered'?<X size={13}/>:number}</button>})}</div>)}</div><div className="seat-legend"><span><i className="available"/>Available</span><span><i className="selected"><Check size={9}/></i>Selected</span><span><i className="held"><Clock3 size={9}/></i>Held</span><span><i className="booked"><X size={9}/></i>Booked</span></div></div>
+      )}
+      {error&&<div className="error-banner" role="alert">{error}</div>}
+      {selected.length>0&&<div className="booking-bar"><div><strong>{[...selected].sort().join(', ')}</strong><span>{selected.length} {selected.length===1?'seat':'seats'} · {formatPaise(total)}</span></div><button className="primary-button" onClick={hold}>Hold seats</button></div>}
+    </div>
+  )
+}
+
+function Checkout({data,update,account}) {
+    const {holdId}=useParams(); const navigate=useNavigate(); const hold=data.holds[holdId]
+    const [remaining,setRemaining]=useState(''); const [busy,setBusy]=useState(false)
+    useEffect(()=>{
+      if(!hold)return undefined
+      const tick=()=>{const left=holdExpiry(new Date(hold.heldAt)).getTime()-Date.now();if(left<=0){update((draft)=>{const e=draft.events.find((item)=>item.id===hold.eventId);hold.seats.forEach((label)=>{e.seats[label[0]][Number(label.slice(1))]='available'});delete draft.holds[holdId];return draft}).catch(()=>{})}else setRemaining(`${String(Math.floor(left/60000)).padStart(2,'0')}:${String(Math.floor((left%60000)/1000)).padStart(2,'0')}`)}
+      tick();const timer=setInterval(tick,1000);return()=>clearInterval(timer)
+    },[holdId,hold,update])
+    if(!hold)return <Navigate to="/" replace/>; if(!account)return <Navigate to="/signin" replace/>
+    const event=data.events.find((e)=>e.id===hold.eventId); if(!event)return <Navigate to="/" replace/>
+    const ticketPrice=hold.seats.length*event.pricePaise; const fee=hold.seats.length*feePaise(event.pricePaise); const total=ticketPrice+fee
+    const release=async()=>{await update((draft)=>{const e=draft.events.find((item)=>item.id===event.id);hold.seats.forEach((label)=>{e.seats[label[0]][Number(label.slice(1))]='available'});delete draft.holds[holdId];return draft});navigate(`/events/${event.id}`)}
+    const pay=async(success)=>{if(busy)return;if(!success)return;setBusy(true);const bookingId=code('BOOK');await update((draft)=>{const e=draft.events.find((item)=>item.id===event.id);hold.seats.forEach((label)=>{e.seats[label[0]][Number(label.slice(1))]='booked'});draft.bookings[bookingId]={id:bookingId,eventId:event.id,accountId:account.id,seats:[...hold.seats],amountPaise:total,createdAt:new Date().toISOString()};hold.seats.forEach((seat)=>draft.tickets.push({id:code('TKT'),code:code('TKT'),accountId:account.id,eventId:event.id,seat,pricePaise:event.pricePaise,feePaise:feePaise(event.pricePaise),status:'valid',bookingId}));delete draft.holds[holdId];return draft});navigate(`/booking/${bookingId}`)}
+    return <div className="page checkout-page"><Link className="back-link" to={`/events/${event.id}`}><ArrowLeft size={18}/>Back to seats</Link><h1>Checkout</h1><div className="checkout-layout"><section className="card"><h2>Order summary</h2><p>{hold.seats.sort().join(', ')}</p><div className="summary-row"><span>Tickets</span><strong>{formatPaise(ticketPrice)}</strong></div><div className="summary-row muted"><span>5% fee</span><strong>{formatPaise(fee)}</strong></div><div className="tear-line"/><div className="summary-row total"><span>Total</span><strong>{formatPaise(total)}</strong></div></section><section className="card"><h2>Demo payment</h2><p className="hold-timer"><Clock3 size={16}/>Hold expires in {remaining}</p><div className="cancel-rule"><strong>Cancellation refund</strong><p>Cancel until 6 hours before the show. 50% of the ticket price; the fee is not returned.</p></div><button className="primary-button" disabled={busy} onClick={()=>pay(true)}>{busy?'Processing…':'Simulate successful payment'}</button><button className="secondary-button full" onClick={()=>pay(false)}>Simulate failed payment</button><button className="text-button" onClick={release}>Release seats</button></section></div></div>
+  }
+
+  function QR({value,compact=false}) {
+    const [src,setSrc]=useState('')
+    useEffect(()=>{QRCode.toDataURL(value,{width:compact?180:240,margin:4,color:{dark:'#000000',light:'#FFFFFF'}}).then(setSrc).catch(()=>setSrc(''))},[value,compact])
+    return src?<img src={src} alt={`QR code ${value}`}/>:null
+  }
+  function TicketStub({ticket,event,compact=false}) {
+    return <article className={`ticket-stub ${compact?'compact':''}`}><div><span className="status-pill">{ticket.status}</span><h2>{event.title}</h2><p>{dateLabel(event.startsAt)}</p><p>{event.venue}, {event.city}</p><div className="ticket-seat"><span>Seat</span><strong>{ticket.seat}</strong></div></div><div className="tear-line vertical"/><div className="ticket-qr"><QR value={ticket.code} compact={compact}/><span>{ticket.code}</span>{!compact&&<Link to={`/tickets/${ticket.id}`}>View ticket</Link>}</div></article>
+  }
+  function Booking({data}) {
+    const {id}=useParams(); const booking=data.bookings[id]; if(!booking)return <Navigate to="/tickets" replace/>
+    const event=data.events.find((e)=>e.id===booking.eventId); const tickets=data.tickets.filter((t)=>t.bookingId===id)
+    return <div className="page success-page"><div className="success-icon"><Check size={34}/></div><p className="eyebrow">Booking confirmed</p><h1>You’re going to {event.title}</h1>{tickets.map((ticket)=><TicketStub key={ticket.id} ticket={ticket} event={event} compact/>)}<Link className="primary-button" to="/tickets">View tickets</Link></div>
+  }
+
+  function Auth({data,update,mode}) {
+    const register=mode==='register'; const navigate=useNavigate(); const location=useLocation()
+    const [name,setName]=useState('');const [email,setEmail]=useState('');const [phone,setPhone]=useState('');const [password,setPassword]=useState('');const [confirm,setConfirm]=useState('');const [show,setShow]=useState(false);const [keep,setKeep]=useState(false);const [terms,setTerms]=useState(false);const [caps,setCaps]=useState(false);const [errors,setErrors]=useState({});const [busy,setBusy]=useState(false)
+    const submit=async(e)=>{e.preventDefault();if(busy)return;const next={};if(!email)next.email='Enter your email';if(password.length<8)next.password='Use at least 8 characters';if(register){if(!name.trim())next.name='Enter your name';if(phone&&!/^\d{10}$/.test(phone))next.phone='Enter 10 digits';if(password!==confirm)next.confirm='Passwords do not match';if(!terms)next.terms='Accept the terms'}setErrors(next);if(Object.keys(next).length)return;setBusy(true)
+      if(register){if(data.accounts.some((a)=>a.email===email.toLowerCase())){setErrors({email:'An account with this email already exists'});setBusy(false);return}await update((draft)=>{const id=code('USR');draft.accounts.push({id,name:name.trim(),email:email.toLowerCase(),phone,role:'customer',passwordHash:bcrypt.hashSync(password,10),reminders:true});draft.session={accountId:id,keep};draft.pendingSelection=undefined;return draft})}
+      else{const failed=data.failedAttempts?.[email.toLowerCase()]||{count:0,until:0};if(failed.until>Date.now()){setErrors({password:'Wait 1 minute before trying again'});setBusy(false);return}const account=data.accounts.find((a)=>a.email===email.toLowerCase());if(!account||!bcrypt.compareSync(password,account.passwordHash)){await update((draft)=>{draft.failedAttempts=draft.failedAttempts||{};const next=(draft.failedAttempts[email.toLowerCase()]?.count||0)+1;draft.failedAttempts[email.toLowerCase()]={count:next,until:next>=5?Date.now()+60000:0};return draft});setErrors({password:'Email or password is incorrect'});setBusy(false);return}await update((draft)=>{draft.session={accountId:account.id,keep};draft.failedAttempts=draft.failedAttempts||{};draft.failedAttempts[email.toLowerCase()]={count:0,until:0};draft.pendingSelection=undefined;return draft})}
+      setBusy(false);navigate(location.state?.from||'/',{replace:true})
+    }
+    return <div className="auth-page"><form className="auth-card" onSubmit={submit}><Link className="brand-link" to="/"><img src="/logo.svg" alt="FairSeat" onError={(e)=>{e.currentTarget.style.display='none'}}/><span className="brand-fallback">fairseat</span></Link><h1>{register?'Create account':'Sign in'}</h1><p className="demo-warning">Demo mode: do not use a real password.</p>{register&&<label>Name<input value={name} onChange={(e)=>setName(e.target.value)} autoComplete="name"/><small className="field-error">{errors.name}</small></label>}<label>Email<input type="email" value={email} onChange={(e)=>setEmail(e.target.value)} autoComplete="email"/><small className="field-error">{errors.email}</small></label>{register&&<label>Phone (optional)<input inputMode="numeric" value={phone} onChange={(e)=>setPhone(e.target.value)} autoComplete="tel"/><small className="field-error">{errors.phone}</small></label>}<label>Password<div className="password-input"><input type={show?'text':'password'} value={password} onChange={(e)=>setPassword(e.target.value)} onKeyUp={(e)=>setCaps(e.getModifierState?.('CapsLock')||false)} autoComplete={register?'new-password':'current-password'}/><button type="button" onClick={()=>setShow((v)=>!v)} aria-label={show?'Hide password':'Show password'}>{show?<X size={18}/>:<UserRound size={18}/>}</button></div>{caps&&<small className="field-warning">Caps Lock is on</small>}<small className="field-error">{errors.password}</small></label>{register&&<><label>Confirm password<div className="password-input"><input type={show?'text':'password'} value={confirm} onChange={(e)=>setConfirm(e.target.value)} autoComplete="new-password"/></div><small className="field-error">{errors.confirm}</small></label><label className="check-label"><input type="checkbox" checked={terms} onChange={(e)=>setTerms(e.target.checked)}/><span>I accept the terms</span></label><small className="field-error">{errors.terms}</small></>}{!register&&<div className="auth-options"><label className="check-label"><input type="checkbox" checked={keep} onChange={(e)=>setKeep(e.target.checked)}/><span>Keep me signed in</span></label><Link to="/forgot-password">Forgot password</Link></div>}<button className="primary-button" type="submit" disabled={busy}>{busy?'Please wait…':register?'Create account':'Sign in'}</button><Link className="text-link" to={register?'/signin':'/register'}>{register?'Already have an account? Sign in':'Create account'}</Link>{!register&&<div className="demo-accounts"><strong>Demo accounts</strong><p>demo@fairseat.test / Demo@1234</p><p>demo2@fairseat.test / Demo@1234</p><p>organiser@fairseat.test / Org@12345</p></div>}</form></div>
+  }
+
+  function Forgot({data,update}) {
+    const [email,setEmail]=useState('');const [link,setLink]=useState('');const [sent,setSent]=useState(false)
+    const submit=async(e)=>{e.preventDefault();const id=code('RESET');await update((draft)=>{draft.resetLinks[id]={email,expiresAt:Date.now()+1800000,used:false};return draft});setLink(`${window.location.origin}/reset-password?code=${id}`);setSent(true)}
+    return <div className="auth-page"><form className="auth-card" onSubmit={submit}><h1>Forgot password</h1><label>Email<input type="email" value={email} onChange={(e)=>setEmail(e.target.value)} required autoComplete="email"/></label>{sent&&<><div className="success-note">If an account exists for this email, we sent a link</div><div className="demo-reset"><strong>Demo link</strong><a href={link}>Open reset link</a></div></>}<button className="primary-button">Send reset link</button><Link className="text-link" to="/signin">Back to sign in</Link></form></div>
+  }
+  function Reset({data,update}) {
+    const navigate=useNavigate(); const codeParam=new URLSearchParams(useLocation().search).get('code'); const reset=codeParam?data.resetLinks[codeParam]:null
+    const [password,setPassword]=useState('');const [confirm,setConfirm]=useState('');const [message,setMessage]=useState('')
+    const submit=async(e)=>{e.preventDefault();if(!reset||reset.used||reset.expiresAt<Date.now()){setMessage(reset?.used?'This reset link has already been used.':'This reset link has expired.');return}if(password.length<8||password!==confirm){setMessage('Use 8 characters and match both passwords.');return}await update((draft)=>{const account=draft.accounts.find((a)=>a.email===reset.email);if(account)account.passwordHash=bcrypt.hashSync(password,10);draft.session=null;draft.resetLinks[codeParam].used=true;return draft});navigate('/signin')}
+    return <div className="auth-page"><form className="auth-card" onSubmit={submit}><h1>Reset password</h1>{message&&<div className="error-banner">{message}</div>}<label>New password<input type="password" value={password} onChange={(e)=>setPassword(e.target.value)} autoComplete="new-password"/></label><label>Confirm password<input type="password" value={confirm} onChange={(e)=>setConfirm(e.target.value)} autoComplete="new-password"/></label><button className="primary-button">Save new password</button></form></div>
+  }
+
+  function Tickets({data,update,account}) {
+    const [tab,setTab]=useState('upcoming'); const navigate=useNavigate()
+    useEffect(()=>{const timer=setInterval(()=>{update((draft)=>{for(const entry of Object.values(draft.waitlists)){if(entry.status==='offered'&&entry.offerUntil&&new Date(entry.offerUntil).getTime()<=Date.now()){entry.status='expired';const event=draft.events.find((e)=>e.id===entry.eventId);if(event&&entry.seat){const next=Object.values(draft.waitlists).filter((w)=>w.eventId===entry.eventId&&w.status==='waiting').sort((a,b)=>a.joinedAt.localeCompare(b.joinedAt))[0];if(next&&canOffer(new Date(event.startsAt),new Date())){next.status='offered';next.offeredAt=new Date().toISOString();next.offerUntil=offerExpiry(new Date(next.offeredAt)).toISOString();next.seat=entry.seat;event.seats[entry.seat[0]][Number(entry.seat.slice(1))]='offered'}else event.seats[entry.seat[0]][Number(entry.seat.slice(1))]='available'}}}return draft}).catch(()=>{})},1000);return()=>clearInterval(timer)},[update])
+    if(!account)return <div className="page empty-state"><Ticket size={32}/><h1>Sign in to see tickets</h1><button className="primary-button" onClick={()=>navigate('/signin')}>Sign in</button></div>
+    const now=Date.now(); const owned=data.tickets.filter((t)=>t.accountId===account.id); const upcoming=owned.filter((t)=>{const e=t.eventId==='past-monsoon'?data.pastEvent:data.events.find((item)=>item.id===t.eventId);return t.status!=='past'&&e&&new Date(e.startsAt).getTime()>=now});const past=owned.filter((t)=>t.status==='past'||t.status==='used'||t.status==='cancelled')
+    const waitlist=Object.values(data.waitlists).filter((entry)=>entry.accountId===account.id)
+    return (
+      <div className="page tickets-page">
+        <h1>My tickets</h1>
+        <div className="tabs" role="tablist">
+          {[['upcoming','Upcoming'],['past','Past'],['waitlist','Waitlist']].map(([value,label]) =>
+            <button key={value} role="tab" aria-selected={tab===value} className={tab===value?'active':''} onClick={()=>setTab(value)}>{label}</button>)}
+        </div>
+        {tab==='waitlist' ? (
+          waitlist.length ? waitlist.map((entry)=>{
+            const event=data.events.find((e)=>e.id===entry.eventId)
+            const left=entry.offerUntil?new Date(entry.offerUntil).getTime()-Date.now():0
+            return (
+              <article className="card waitlist-card" key={entry.id}>
+                <span className="status-pill">{entry.status}</span>
+                <h2>{event.title}</h2>
+                <p>{dateLabel(event.startsAt)}</p>
+                {entry.status==='offered' ? (
+                  <>
+                    <p>Offer ends in {Math.max(0,Math.ceil(left/1000))} seconds</p>
+                    <button className="primary-button" onClick={async()=>{
+                      const holdId=code('OFFER')
+                      await update((draft)=>{
+                        draft.holds[holdId]={id:holdId,eventId:event.id,accountId:account.id,seats:[entry.seat],heldAt:new Date().toISOString(),rescueTicketId:entry.rescueTicketId}
+                        draft.waitlists[entry.id].status='bought'
+                        return draft
+                      })
+                      navigate(`/checkout/${holdId}`)
+                    }}>Accept offer</button>
+                  </>
+                ) : <button className="secondary-button" onClick={()=>update((draft)=>{draft.waitlists[entry.id].status='left';return draft})}>Leave waitlist</button>}
+              </article>
+            )
+          }) : <div className="empty-state"><Clock3 size={32}/><h2>No waitlist entries</h2></div>
+        ) : (
+          (tab==='upcoming'?upcoming:past).length ? (tab==='upcoming'?upcoming:past).map((ticket)=>{
+            const event=ticket.eventId==='past-monsoon'?data.pastEvent:data.events.find((e)=>e.id===ticket.eventId)
+            return <TicketStub key={ticket.id} ticket={ticket} event={event}/>
+          }) : <div className="empty-state"><Ticket size={32}/><h2>{tab==='upcoming'?'No upcoming tickets':'No past tickets'}</h2></div>
+        )}
+      </div>
+    )
+  }
+
+  function TicketDetail({data,update,account}) {
+    const {id}=useParams(); const ticket=data.tickets.find((t)=>t.id===id); const navigate=useNavigate(); const [confirm,setConfirm]=useState(false)
+    if(!ticket)return <Navigate to="/tickets" replace/>; if(!account||ticket.accountId!==account.id)return <Navigate to="/tickets" replace/>
+    const event=ticket.eventId==='past-monsoon'?data.pastEvent:data.events.find((e)=>e.id===ticket.eventId)
+    const refund=Object.values(data.refunds).find((r)=>r.ticketId===ticket.id)
+    const cancel=async()=>{await update((draft)=>{const t=draft.tickets.find((item)=>item.id===ticket.id);t.status='cancelled';const e=draft.events.find((item)=>item.id===ticket.eventId);if(e)e.seats[ticket.seat[0]][Number(ticket.seat.slice(1))]='available';const rid=code('REF');draft.refunds[rid]={id:rid,ticketId:ticket.id,reason:'cancel',amountPaise:cancelRefundPaise(ticket.pricePaise),status:'queued',promisedBy:new Date(Date.now()+604800000).toISOString(),requestedAt:new Date().toISOString()};if(e){const waiter=Object.values(draft.waitlists).filter((w)=>w.eventId===ticket.eventId&&w.status==='waiting').sort((a,b)=>a.joinedAt.localeCompare(b.joinedAt))[0];if(waiter&&canOffer(new Date(e.startsAt),new Date())){waiter.status='offered';waiter.offeredAt=new Date().toISOString();waiter.offerUntil=offerExpiry(new Date(waiter.offeredAt)).toISOString();waiter.seat=ticket.seat;waiter.rescueTicketId=ticket.id;e.seats[ticket.seat[0]][Number(ticket.seat.slice(1))]='offered'}}return draft});setConfirm(false)}
+    const advance=async()=>{await update((draft)=>{const r=draft.refunds[refund.id];r.status=r.status==='queued'?'sent':r.status==='sent'?'done':'done';return draft})}
+    const calendar=()=>{const start=new Date(event.startsAt).toISOString().replace(/[-:]/g,'').replace('.000Z','Z');const end=new Date(new Date(event.startsAt).getTime()+7200000).toISOString().replace(/[-:]/g,'').replace('.000Z','Z');const text=`BEGIN:VCALENDAR\nVERSION:2.0\nBEGIN:VEVENT\nSUMMARY:${event.title}\nLOCATION:${event.venue}, ${event.city}\nDTSTART:${start}\nDTEND:${end}\nEND:VEVENT\nEND:VCALENDAR`;const url=URL.createObjectURL(new Blob([text],{type:'text/calendar'}));const a=document.createElement('a');a.href=url;a.download=`${event.title}.ics`;a.click();URL.revokeObjectURL(url)}
+    return <div className="page ticket-detail-page"><Link className="back-link" to="/tickets"><ArrowLeft size={18}/>My tickets</Link><div className="detail-layout"><TicketStub ticket={ticket} event={event}/><aside className="card"><h2>Receipt</h2><div className="summary-row"><span>Ticket</span><strong>{formatPaise(ticket.pricePaise)}</strong></div><div className="summary-row muted"><span>Fee</span><strong>{formatPaise(ticket.feePaise)}</strong></div><div className="tear-line"/><div className="summary-row total"><span>Paid</span><strong>{formatPaise(ticket.pricePaise+ticket.feePaise)}</strong></div>{refund&&<div className="refund-status"><strong>{formatPaise(refund.amountPaise)} · {refund.status}</strong><span>Promised {dateLabel(refund.promisedBy).split(' · ')[0]}</span><button className="secondary-button" onClick={advance}>Advance refund status</button></div>}{ticket.status==='valid'&&(canCancel(new Date(event.startsAt),new Date())?<button className="danger-button" onClick={()=>setConfirm(true)}>Cancel ticket</button>:<p className="field-error">Cancellation closes 6 hours before the show.</p>)}</aside></div>{confirm&&<div className="dialog-backdrop"><div className="dialog" role="dialog" aria-modal="true"><h2>Cancel seat {ticket.seat}?</h2><p>You receive {formatPaise(cancelRefundPaise(ticket.pricePaise))}. The fee is not returned.</p><button className="danger-button" onClick={cancel}>Confirm cancellation</button><button className="secondary-button" onClick={()=>setConfirm(false)}>Keep ticket</button></div></div>}<div className="ticket-actions"><button className="secondary-button" onClick={calendar}>Add to calendar</button><button className="secondary-button" onClick={()=>window.print()}>Download or print</button></div></div>
+  }
+
+  function Settings({data,update,account,choice,setChoice}) {
+    const [dialog,setDialog]=useState('');const [message,setMessage]=useState('');const [name,setName]=useState(account?.name||'');const [phone,setPhone]=useState(account?.phone||'');const [password,setPassword]=useState('');const [newPassword,setNewPassword]=useState('');const [confirm,setConfirm]=useState('')
+    const save=async(updater,text)=>{await update(updater);setMessage(text);setDialog('')}
+    const upcoming=account&&data.tickets.some((t)=>t.accountId===account.id&&t.status==='valid')
+    const organised=account?.role==='organiser'&&data.events.some((e)=>e.organiserId===account.id&&new Date(e.startsAt)>new Date())
+    const unfinished=account&&Object.values(data.refunds).some((r)=>r.status!=='done')
+    return <div className="page settings-page"><h1>Settings</h1>{message&&<div className="success-note" role="status">{message}</div>}<section className="settings-card"><h2>Appearance</h2><div className="theme-options">{[['light','Light'],['dark','Dark'],['system','Same as phone']].map(([value,label])=><button key={value} className={choice===value?'selected':''} aria-pressed={choice===value} onClick={()=>{setChoice(value);setMessage(`${label} theme selected`)}}>{label}</button>)}</div></section>{account?<><section className="settings-card"><h2>Profile</h2><button className="settings-row" onClick={()=>setDialog('profile')}><span><strong>Name</strong><small>{account.name}</small></span><ChevronRight size={18}/></button><button className="settings-row" onClick={()=>setDialog('profile')}><span><strong>Phone</strong><small>{account.phone||'Not set'}</small></span><ChevronRight size={18}/></button></section><section className="settings-card"><h2>Security</h2><button className="settings-row" onClick={()=>setDialog('password')}><span><strong>Change password</strong></span><ChevronRight size={18}/></button><button className="settings-row" onClick={()=>setDialog('logout')}><span><strong>Sign out of all devices</strong></span><ChevronRight size={18}/></button></section><section className="settings-card"><h2>Notifications</h2><label className="toggle-row"><span><strong>Optional event reminders</strong><small>Booking, offer, refund and show-change messages stay on.</small></span><input type="checkbox" checked={account.reminders} onChange={(e)=>update((draft)=>{draft.accounts.find((a)=>a.id===account.id).reminders=e.target.checked;return draft})}/></label><p className="demo-warning">In demo mode, nothing is really sent.</p></section><section className="settings-card"><h2>Account</h2><button className="settings-row" onClick={()=>setDialog('delete')}><span><strong>Delete account</strong></span><ChevronRight size={18}/></button></section><button className="danger-button" onClick={()=>setDialog('signout')}>Sign out</button></>:<section className="settings-card"><h2>Account</h2><Link className="settings-row" to="/signin"><span><strong>Sign in</strong></span><ChevronRight size={18}/></Link></section>}<section className="settings-card"><h2>Help</h2><Link className="settings-row" to="/help"><span><strong>Support and policies</strong></span><ChevronRight size={18}/></Link></section>{dialog&&<div className="dialog-backdrop" onPointerDown={(e)=>{if(e.target===e.currentTarget)setDialog('')}}><div className="dialog" role="dialog" aria-modal="true" aria-label={dialog}>{dialog==='profile'&&<><h2>Edit profile</h2><label>Name<input value={name} onChange={(e)=>setName(e.target.value)}/></label><label>Phone<input value={phone} onChange={(e)=>setPhone(e.target.value)} inputMode="numeric"/></label>{phone&&!/^\d{10}$/.test(phone)&&<small className="field-error">Enter 10 digits</small>}<button className="primary-button" disabled={!name.trim()||(phone&&!/^\d{10}$/.test(phone))} onClick={()=>save((draft)=>{const a=draft.accounts.find((item)=>item.id===account.id);a.name=name.trim();a.phone=phone;return draft},'Profile saved')}>Save</button></>}{dialog==='password'&&<><h2>Change password</h2><label>Current password<input type="password" value={password} onChange={(e)=>setPassword(e.target.value)} autoComplete="current-password"/></label><label>New password<input type="password" value={newPassword} onChange={(e)=>setNewPassword(e.target.value)} autoComplete="new-password"/></label><label>Confirm password<input type="password" value={confirm} onChange={(e)=>setConfirm(e.target.value)} autoComplete="new-password"/></label><button className="primary-button" disabled={!bcrypt.compareSync(password,account.passwordHash)||newPassword.length<8||newPassword!==confirm} onClick={()=>save((draft)=>{draft.accounts.find((a)=>a.id===account.id).passwordHash=bcrypt.hashSync(newPassword,10);return draft},'Password changed')}>Save password</button></>}{dialog==='logout'&&<><h2>Sign out all devices?</h2><button className="primary-button" onClick={()=>save((draft)=>{draft.session=null;return draft},'Signed out on all devices')}>Sign out all devices</button></>}{dialog==='signout'&&<><h2>Sign out?</h2><button className="primary-button" onClick={()=>save((draft)=>{draft.session=null;return draft},'Signed out')}>Sign out</button></>}{dialog==='delete'&&<><h2>Delete account</h2>{upcoming||organised||unfinished?<p className="error-banner">{upcoming?'You have upcoming tickets. ':''}{organised?'You have upcoming organised events. ':''}{unfinished?'There are unfinished refunds.':''}</p>:<><label>Password<input type="password" value={password} onChange={(e)=>setPassword(e.target.value)}/></label><button className="danger-button" disabled={!bcrypt.compareSync(password,account.passwordHash)} onClick={()=>save((draft)=>{draft.accounts=draft.accounts.filter((a)=>a.id!==account.id);draft.session=null;return draft},'Account deleted')}>Confirm delete</button></>}</>}<button className="text-button" onClick={()=>setDialog('')}>Close</button></div></div>}</div>
+  }
+
+  function Policy({type,reset}) {
+    const navigate=useNavigate();const text={help:['Help','Support: [to be written]','Use reset demo data below.'],terms:['Terms','[to be written]'],privacy:['Privacy','[to be written]'],refund:['Refund rules','Cancel until 6 hours before the show for 50% of the ticket price. The fee is not returned.','Show changes or cancellations return ticket plus fee.']}[type]
+    return <div className="page policy-page"><button className="back-link" onClick={()=>navigate(-1)}><ArrowLeft size={18}/>Back</button><h1>{text[0]}</h1><section className="card">{text.slice(1).map((item)=><p key={item}>{item}</p>)}{type==='help'&&reset&&<button className="danger-button" onClick={()=>{reset();window.location.href='/'}}>Reset demo data</button>}</section></div>
+  }
+  function OrganiserGuard({account,children}) {return account?.role==='organiser'?children:<Navigate to="/" replace/>}
+  function Organiser({data,account}) {
+    const navigate=useNavigate();const events=data.events.filter((e)=>e.organiserId===account.id)
+    return <div className="page organiser-page"><div className="page-heading"><div><span className="eyebrow">Organiser</span><h1>Dashboard</h1></div><button className="primary-button" onClick={()=>navigate('/organiser/events/new')}>Create event</button></div>{events.map((event)=>{const seats=Object.values(event.seats).flatMap((row)=>Object.values(row));const sold=seats.filter((s)=>s==='booked').length;const waitlist=Object.values(data.waitlists).filter((w)=>w.eventId===event.id).length;return <article className="card organiser-event" key={event.id}><div><h2>{event.title}</h2><p>{dateLabel(event.startsAt)} · {event.venue}</p></div><div className="organiser-metrics"><div><span>Seats sold</span><strong>{sold}</strong></div><div><span>Waitlist</span><strong>{waitlist}</strong></div></div><div className="organiser-actions"><button className="secondary-button" onClick={()=>navigate(`/organiser/events/${event.id}`)}>Edit event</button><Link className="secondary-button" to="/organiser/checkin">Check in</Link></div></article>})}<button className="secondary-button" onClick={()=>navigate('/organiser/checkin')}>Open entry scan</button></div>
+  }
+  function EventEditor({data,update,account}) {
+    const {id}=useParams(); const existing=id?data.events.find((e)=>e.id===id):null
+    const [title,setTitle]=useState(existing?.title||'');const [description,setDescription]=useState(existing?.description||'');const [type,setType]=useState(existing?.type||'Theatre');const [city,setCity]=useState(existing?.city||'Pune');const [venue,setVenue]=useState(existing?.venue||'');const [date,setDate]=useState(existing?existing.startsAt.slice(0,10):'');const [time,setTime]=useState(existing?existing.startsAt.slice(11,16):'');const [language,setLanguage]=useState(existing?.language||'Hindi');const [age,setAge]=useState(existing?.ageLimit||10);const [rules,setRules]=useState(existing?.rules||'');const [rows,setRows]=useState(existing?.rows||5);const [perRow,setPerRow]=useState(existing?.seatsPerRow||8);const [price,setPrice]=useState(existing?existing.pricePaise/100:200);const [errors,setErrors]=useState({})
+    if(id&&(!existing||existing.organiserId!==account.id))return <Navigate to="/organiser" replace/>
+    const sold=existing&&Object.values(existing.seats).flatMap((row)=>Object.values(row)).some((s)=>s==='booked')
+    const submit=async(status)=>{
+      const next={};if(!title.trim())next.title='Enter a title';if(!venue.trim())next.venue='Enter a venue';if(!date||!time||new Date(`${date}T${time}:00`).getTime()<=Date.now())next.date='Use a future date';if(rows<1||rows>10)next.rows='Use 1 to 10 rows';if(perRow<1||perRow>12)next.seats='Use 1 to 12 seats';if(!Number.isFinite(Number(price))||Number(price)<1)next.price='Enter a valid price';setErrors(next);if(Object.keys(next).length)return
+      await update((draft)=>{const seats={};for(let r=0;r<Number(rows);r++){const row=String.fromCharCode(65+r);seats[row]={};for(let n=1;n<=Number(perRow);n++)seats[row][n]=existing&&sold?existing.seats[row]?.[n]||'available':'available'}const event={id:existing?.id||code('EVT'),title:title.trim(),description,type,city,venue,startsAt:new Date(`${date}T${time}:00`).toISOString(),language,ageLimit:Number(age),rules,rows:Number(rows),seatsPerRow:Number(perRow),pricePaise:Math.round(Number(price)*100),status,organiserId:account.id,mapUrl:`https://www.google.com/maps/search/?api=1&query=${encodeURIComponent(`${venue} ${city}`)}`,seats:existing&&sold?existing.seats:seats};if(existing)draft.events[draft.events.findIndex((e)=>e.id===existing.id)]=event;else draft.events.push(event);return draft})
+    }
+    return <div className="page event-form-page"><Link className="back-link" to="/organiser"><ArrowLeft size={18}/>Dashboard</Link><h1>{existing?'Edit event':'Create event'}</h1><form className="event-form" onSubmit={(e)=>{e.preventDefault();submit('draft')}}><div className="form-grid"><label>Title<input value={title} onChange={(e)=>setTitle(e.target.value)}/><small className="field-error">{errors.title}</small></label><label>Type<select value={type} onChange={(e)=>setType(e.target.value)}><option>Theatre</option><option>Music</option></select></label><label>Description<textarea value={description} onChange={(e)=>setDescription(e.target.value)}/></label><label>City<select value={city} onChange={(e)=>setCity(e.target.value)}><option>Pune</option><option>Mumbai</option></select></label><label>Venue<input value={venue} onChange={(e)=>setVenue(e.target.value)}/><small className="field-error">{errors.venue}</small></label><label>Map link<input value={existing?.mapUrl||''} readOnly/></label><label>Date<input type="date" value={date} onChange={(e)=>setDate(e.target.value)}/><small className="field-error">{errors.date}</small></label><label>Time<input type="time" value={time} onChange={(e)=>setTime(e.target.value)}/></label><label>Language<input value={language} onChange={(e)=>setLanguage(e.target.value)}/></label><label>Age limit<input type="number" value={age} onChange={(e)=>setAge(e.target.value)}/></label><label>Rules<textarea value={rules} onChange={(e)=>setRules(e.target.value)}/></label><label>Rows<input type="number" min="1" max="10" value={rows} disabled={sold} onChange={(e)=>setRows(e.target.value)}/><small className="field-error">{errors.rows}</small></label><label>Seats per row<input type="number" min="1" max="12" value={perRow} disabled={sold} onChange={(e)=>setPerRow(e.target.value)}/><small className="field-error">{errors.seats}</small></label><label>Ticket price (₹)<input type="number" min="1" step="0.01" value={price} onChange={(e)=>setPrice(e.target.value)}/><small className="field-error">{errors.price}</small></label></div><div className="form-actions"><button type="submit" className="secondary-button">Save draft</button><button type="button" className="primary-button" onClick={()=>submit('published')}>Publish</button></div></form></div>
+  }
+  function CheckIn({data,update}) {
+    const [codeValue,setCodeValue]=useState('');const [result,setResult]=useState('');const video=useRef(null);const scanner=useRef(null);const location=useLocation();useEffect(()=>()=>scanner.current?.stop(),[])
+    const check=async(value)=>{const ticket=data.tickets.find((item)=>item.code===value.trim());if(!ticket){setResult('Not found');return}if(ticket.status==='cancelled'){setResult('Cancelled');return}if(ticket.status==='used'){setResult('Already used');return}const eventId=new URLSearchParams(location.search).get('event')||data.events[0].id;if(ticket.eventId!==eventId){setResult('Wrong event');return}await update((draft)=>{const draftTicket=draft.tickets.find((item)=>item.id===ticket.id);checkInOnce(draftTicket);return draft});setResult('Valid')}
+    const start=async()=>{if(!window.isSecureContext){setResult('Camera needs localhost or HTTPS. Use manual entry.');return}try{scanner.current=new QrScanner(video.current,(scan)=>{const value=typeof scan==='string'?scan:scan.data;check(value);scanner.current?.stop()},{returnDetailedScanResult:true});await scanner.current.start()}catch{setResult('Camera access was refused or unavailable. Use manual entry.')}}
+    return <div className="page checkin-page"><Link className="back-link" to="/organiser"><ArrowLeft size={18}/>Dashboard</Link><h1>Entry scan</h1><div className="checkin-layout"><section className="card camera-card"><video ref={video} muted/><button className="primary-button" onClick={start}>Start camera</button></section><section className="card"><h2>Manual entry</h2><label>Ticket code<input value={codeValue} onChange={(e)=>setCodeValue(e.target.value)}/></label><button className="primary-button" onClick={()=>check(codeValue)}>Check ticket</button>{result&&<div className="scan-result" role="status">{result}</div>}</section></div></div>
+  }
+  function NotFound(){return <div className="page empty-state"><h1>Page not found</h1><p>The page you requested does not exist.</p><Link className="primary-button" to="/">Go home</Link></div>}
+
+  export default function App(){return <BrowserRouter><Shell/></BrowserRouter>}

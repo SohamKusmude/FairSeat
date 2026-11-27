@@ -1,0 +1,63 @@
+@import url('https://fonts.googleapis.com/css2?family=Bricolage+Grotesque:wght@500;600;700&family=DM+Sans:wght@400;500;600;700&display=swap');
+
+:root {
+  font-family: 'DM Sans', sans-serif;
+  color: #17201D;
+  background: #FAF7F0;
+  font-synthesis: none;
+  text-rendering: optimizeLegibility;
+  -webkit-font-smoothing: antialiased;
+  --bg: #FAF7F0;
+  --card: #FFFFFF;
+  --text: #17201D;
+  --quiet: #56635E;
+  --primary: #0F6B5C;
+  --primary-text: #FFFFFF;
+  --highlight: #F2A93B;
+  --border: #D9DED9;
+  --input: #7C857F;
+  --error: #B3261E;
+  --logo-cut: #FFFFFF;
+}
+
+:root[data-theme='dark'] {
+  color-scheme: dark;
+  --bg: #101614;
+  --card: #1A2320;
+  --text: #EEF3F0;
+  --quiet: #A7B6B0;
+  --primary: #4FD1B5;
+  --primary-text: #06201A;
+  --highlight: #F5B957;
+  --border: #33443E;
+  --input: #6E8279;
+  --error: #FF8A80;
+  --logo-cut: #101614;
+  color: var(--text);
+  background: var(--bg);
+}
+
+* { box-sizing: border-box; }
+
+body {
+  margin: 0;
+  min-width: 320px;
+  min-height: 100vh;
+  background: var(--bg);
+  color: var(--text);
+}
+
+button, input { font: inherit; }
+button { cursor: pointer; }
+
+.sr-only {
+  position: absolute;
+  width: 1px;
+  height: 1px;
+  padding: 0;
+  margin: -1px;
+  overflow: hidden;
+  clip: rect(0, 0, 0, 0);
+  white-space: nowrap;
+  border: 0;
+}
