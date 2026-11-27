@@ -1,6 +1,17 @@
 import { describe, expect, it } from 'vitest'
 import { feePaise, finalPricePaise, formatPaise } from './money'
 import { canCancel, cancelRefundPaise, resaleRefundPaise, holdExpiry, offerExpiry, canOffer, canChooseSeatCount, checkInOnce, canHoldSeat } from './rules'
+import { makeSeed, DEMO_STORAGE_KEY } from '../services/demoStore'
+
+describe('demo seed', () => {
+  it('uses version 2 and the fixed Santoor date in IST', () => {
+    const seed = makeSeed(new Date('2026-11-27T10:00:00.000Z'))
+    const santoor = seed.events.find((event) => event.id === 'santoor-evening')
+    expect(DEMO_STORAGE_KEY).toBe('fairseat.demo.v2')
+    expect(seed.version).toBe(2)
+    expect(santoor.startsAt).toBe('2026-12-20T13:00:00.000Z')
+  })
+})
 
 describe('money helpers', () => {
   it('calculates exact ₹367.50 and ₹1,102.50', () => {

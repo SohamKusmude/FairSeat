@@ -1,6 +1,6 @@
 import bcrypt from 'bcryptjs'
 
-export const DEMO_STORAGE_KEY = 'fairseat.demo.v1'
+export const DEMO_STORAGE_KEY = 'fairseat.demo.v2'
 
 function randomCode(prefix = 'FS') {
   const bytes = new Uint8Array(9)
@@ -29,7 +29,7 @@ function seatMap(overrides = {}) {
   return rows
 }
 
-function makeSeed(now = new Date()) {
+export function makeSeed(now = new Date()) {
   const natak = new Date(now.getFullYear(), 11, 12, 19, 0)
   if (natak.getTime() <= now.getTime()) natak.setFullYear(natak.getFullYear() + 1)
   const music = new Date(now.getFullYear(), now.getMonth(), now.getDate() + 3, 18, 30)
@@ -46,7 +46,7 @@ function makeSeed(now = new Date()) {
   const customerPassword = bcrypt.hashSync('Demo@1234', 10)
   const organiserPassword = bcrypt.hashSync('Org@12345', 10)
   return {
-    version: 1,
+    version: 2,
     accounts: [
       { id: 'customer-1', name: 'Soham Kusmude', email: 'demo@fairseat.test', phone: '9876543210', role: 'customer', passwordHash: customerPassword, reminders: true },
       { id: 'customer-2', name: 'Demo Two', email: 'demo2@fairseat.test', phone: '9876543211', role: 'customer', passwordHash: customerPassword, reminders: true },
@@ -59,7 +59,7 @@ function makeSeed(now = new Date()) {
     venueChoice: 'All venues',
     events: [
       { id: 'natak-night', title: 'Natak Night', type: 'Theatre', city: 'Pune', venue: 'Rang Mandir', startsAt: natak.toISOString(), language: 'Marathi', ageLimit: 8, description: 'A moving evening of Marathi theatre.', rules: 'Late entry is allowed between scenes.', pricePaise: 20000, status: 'published', organiserId: 'organiser-1', rows: 5, seatsPerRow: 8, seats: natakRows, mapUrl: 'https://www.google.com/maps/search/?api=1&query=Rang+Mandir+Pune' },
-      { id: 'santoor-evening', title: 'Santoor Evening', type: 'Music', city: 'Pune', venue: 'Balgandharva Hall', startsAt: isoAt(new Date(now.getFullYear(), now.getMonth(), now.getDate() + 8, 18, 30), 18, 30), language: 'Hindi', ageLimit: 10, description: 'An intimate evening of Indian classical music.', rules: 'Phones on silent.', pricePaise: 35000, status: 'published', organiserId: 'organiser-1', rows: 5, seatsPerRow: 8, seats: santoorRows, mapUrl: 'https://www.google.com/maps/search/?api=1&query=Balgandharva+Hall+Pune' },
+      { id: 'santoor-evening', title: 'Santoor Evening', type: 'Music', city: 'Pune', venue: 'Balgandharva Hall', startsAt: '2026-12-20T13:00:00.000Z', language: 'Hindi', ageLimit: 10, description: 'An intimate evening of Indian classical music.', rules: 'Phones on silent.', pricePaise: 35000, status: 'published', organiserId: 'organiser-1', rows: 5, seatsPerRow: 8, seats: santoorRows, mapUrl: 'https://www.google.com/maps/search/?api=1&query=Balgandharva+Hall+Pune' },
       { id: 'the-last-audience', title: 'The Last Audience', type: 'Theatre', city: 'Pune', venue: 'Shaniwar Wada', startsAt: isoAt(new Date(now.getFullYear(), now.getMonth(), now.getDate() + 12, 20, 0), 20, 0), language: 'Marathi', ageLimit: 12, description: 'A night of drama at a historic landmark.', rules: 'No re-entry after the opening scene.', pricePaise: 18000, status: 'published', organiserId: 'organiser-1', rows: 5, seatsPerRow: 8, seats: audienceRows, mapUrl: 'https://www.google.com/maps/search/?api=1&query=Shaniwar+Wada+Pune' },
       { id: 'sample-music-night', title: 'Sample Music Night', type: 'Music', city: 'Mumbai', venue: 'Sample Hall', startsAt: isoAt(music, 18, 30), language: 'Hindi', ageLimit: 12, description: 'A sample music showcase in Mumbai.', rules: 'No photography during performances.', pricePaise: 25000, status: 'published', organiserId: 'organiser-1', rows: 5, seatsPerRow: 8, seats: musicRows, mapUrl: 'https://www.google.com/maps/search/?api=1&query=Sample+Hall+Mumbai' },
       { id: 'sample-full-house', title: 'Sample Full House', type: 'Theatre', city: 'Pune', venue: 'Sample Studio', startsAt: isoAt(fullHouse, 19, 0), language: 'Marathi', ageLimit: 10, description: 'A sold-out sample theatre performance.', rules: 'Please arrive 20 minutes early.', pricePaise: 20000, status: 'published', organiserId: 'organiser-1', rows: 5, seatsPerRow: 8, seats: fullRows, mapUrl: 'https://www.google.com/maps/search/?api=1&query=Sample+Studio+Pune' },
@@ -89,7 +89,7 @@ export function loadDemoData() {
       return seed
     }
     const parsed = JSON.parse(raw)
-    if (parsed.version !== 1 || !Array.isArray(parsed.accounts) || !Array.isArray(parsed.events)) throw new Error('Invalid demo data')
+    if (parsed.version !== 2 || !Array.isArray(parsed.accounts) || !Array.isArray(parsed.events)) throw new Error('Invalid demo data')
     return parsed
   } catch {
     const seed = makeSeed()
