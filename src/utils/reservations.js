@@ -254,6 +254,36 @@ export function cancelTicket(data, { ticketId, refundId, now = Date.now() }) {
   return next
 }
 
+export function claimShowChangeRefund(data, { ticketId, refundId, now = Date.now() }) {
+  const ticket = data.tickets.find((item) => item.id === ticketId)
+  if (!ticket || ticket.status !== 'valid' || ticket.showChanged !== true) {
+    throw new Error('A full refund is not available for this ticket')
+  }
+  if (!refundId) throw new Error('Refund ID is required')
+  const event = data.events.find((item) => item.id === ticket.eventId)
+  if (!event || event.status !== 'published') {
+    throw new Error('This changed show is no longer available')
+  }
+
+  const next = structuredClone(data)
+  const changedTicket = next.tickets.find((item) => item.id === ticketId)
+  changedTicket.status = 'cancelled'
+  changedTicket.showChanged = false
+  changedTicket.showChangedRefundedAt = new Date(now).toISOString()
+  next.refunds[refundId] = {
+    id: refundId,
+    ticketId,
+    reason: 'show-changed',
+    label: 'Show changed',
+    amountPaise: ticket.pricePaise + ticket.feePaise,
+    status: 'queued',
+    promisedBy: new Date(now + 7 * 24 * 60 * 60 * 1000).toISOString(),
+    requestedAt: changedTicket.showChangedRefundedAt,
+  }
+  offerSeatToNextWaiting(next, ticket.eventId, ticket.seat, null, now)
+  return next
+}
+
 export function completeHold(data, {
   holdId,
   accountId,

@@ -1,6 +1,6 @@
 import bcrypt from 'bcryptjs'
 
-export const DEMO_DATA_VERSION = 3
+export const DEMO_DATA_VERSION = 4
 export const DEMO_STORAGE_KEY = `fairseat.demo.v${DEMO_DATA_VERSION}`
 
 function randomCode(prefix = 'FS') {

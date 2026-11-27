@@ -1,5 +1,5 @@
 import { Component, useCallback, useEffect, useRef, useState } from 'react'
-import { BrowserRouter, Link, Navigate, Route, Routes, useLocation, useNavigate, useParams } from 'react-router-dom'
+import { BrowserRouter, Link, Navigate, Route, Routes, useLocation, useNavigate, useParams, useSearchParams } from 'react-router-dom'
 import { ArrowLeft, CalendarDays, Check, ChevronRight, Clock3, MapPin, Moon, Search, Settings as SettingsIcon, Share2, Sun, Ticket, UserRound, X } from 'lucide-react'
 import QRCode from 'qrcode'
 import QrScanner from 'qr-scanner'
@@ -7,11 +7,12 @@ import bcrypt from 'bcryptjs'
 import './App.css'
 import { DEMO_STORAGE_KEY, loadDemoData, resetDemoData, saveDemoData } from './services/demoStore'
 import { feePaise, finalPricePaise, formatPaise } from './utils/money'
-import { canCancel, cancelRefundPaise, holdExpiry, checkInOnce, canChooseSeatCount } from './utils/rules'
+import { canCancel, cancelRefundPaise, holdExpiry, canChooseSeatCount } from './utils/rules'
 import { createSeatLayout, getSeatRows, isEventSoldOut, sortSeatLabels } from './utils/seatMap'
 import {
   acceptWaitlistOffer,
   cancelTicket,
+  claimShowChangeRefund,
   completeHold,
   createSeatHold,
   getActiveHold,
@@ -23,11 +24,14 @@ import {
   processExpiredReservations,
   releaseHold,
 } from './utils/reservations'
+import { cancelOrganiserEvent, checkInTicket } from './utils/organiserEvents'
 import {
   getEventStartsAt,
   getIndiaDateTimeInputs,
+  hasMaterialShowChange,
   hasEventChanges,
   isCustomerVisibleEvent,
+  publishEvent,
   upsertEvent,
   validateEventForPublish,
 } from './utils/eventEditor'
@@ -203,7 +207,7 @@ function Shell() {
             <Route path="/organiser" element={<OrganiserGuard account={account}><Organiser data={data} update={update} account={account} /></OrganiserGuard>} />
             <Route path="/organiser/events/new" element={<OrganiserGuard account={account}><EventEditor data={data} update={update} account={account} /></OrganiserGuard>} />
             <Route path="/organiser/events/:id" element={<OrganiserGuard account={account}><EventEditor data={data} update={update} account={account} /></OrganiserGuard>} />
-            <Route path="/organiser/checkin" element={<OrganiserGuard account={account}><CheckIn data={data} update={update} /></OrganiserGuard>} />
+            <Route path="/organiser/checkin" element={<OrganiserGuard account={account}><CheckIn data={data} update={update} account={account} /></OrganiserGuard>} />
             <Route path="*" element={<NotFound />} />
           </Routes>
         </RouteErrorBoundary>
@@ -534,9 +538,14 @@ function Checkout({data,update,account}) {
   }
 
   function TicketDetail({data,update,account}) {
-    const {id}=useParams(); const ticket=data.tickets.find((t)=>t.id===id); const navigate=useNavigate(); const [confirm,setConfirm]=useState(false);const [actionError,setActionError]=useState('')
+    const {id}=useParams()
+    const ticket=data.tickets.find((item)=>item.id===id)
+    const navigate=useNavigate()
+    const [confirm,setConfirm]=useState(false)
+    const [refundConfirm,setRefundConfirm]=useState(false)
+    const [actionError,setActionError]=useState('')
     if(!ticket)return <Navigate to="/tickets" replace/>; if(!account||ticket.accountId!==account.id)return <Navigate to="/tickets" replace/>
-    const event=ticket.eventId==='past-monsoon'?data.pastEvent:data.events.find((e)=>e.id===ticket.eventId)
+    const event=ticket.eventId==='past-monsoon'?data.pastEvent:data.events.find((item)=>item.id===ticket.eventId)
     const refunds=getTicketRefunds(data,ticket.id)
     const refundTotal=getTicketRefundTotalPaise(data,ticket.id)
     const cancel=async()=>{
@@ -547,6 +556,16 @@ function Checkout({data,update,account}) {
       }catch(error){
         const detail=error instanceof Error?error.message:'Unknown error'
         setActionError(`Ticket could not be cancelled: ${detail}`)
+      }
+    }
+    const claimFullRefund=async()=>{
+      try{
+        await update((draft)=>claimShowChangeRefund(draft,{ticketId:ticket.id,refundId:code('REF')}))
+        setRefundConfirm(false)
+        setActionError('')
+      }catch(error){
+        const detail=error instanceof Error?error.message:'Unknown error'
+        setActionError(`Full refund could not be requested: ${detail}`)
       }
     }
     const advance=async(refundId)=>{
@@ -562,8 +581,62 @@ function Checkout({data,update,account}) {
         setActionError(`Refund status could not be updated: ${detail}`)
       }
     }
-    const calendar=()=>{const start=new Date(event.startsAt).toISOString().replace(/[-:]/g,'').replace('.000Z','Z');const end=new Date(new Date(event.startsAt).getTime()+7200000).toISOString().replace(/[-:]/g,'').replace('.000Z','Z');const text=`BEGIN:VCALENDAR\nVERSION:2.0\nBEGIN:VEVENT\nSUMMARY:${event.title}\nLOCATION:${event.venue}, ${event.city}\nDTSTART:${start}\nDTEND:${end}\nEND:VEVENT\nEND:VCALENDAR`;const url=URL.createObjectURL(new Blob([text],{type:'text/calendar'}));const a=document.createElement('a');a.href=url;a.download=`${event.title}.ics`;a.click();URL.revokeObjectURL(url)}
-    return <div className="page ticket-detail-page"><Link className="back-link" to="/tickets"><ArrowLeft size={18}/>My tickets</Link>{actionError&&<div className="error-banner" role="alert">{actionError}</div>}<div className="detail-layout"><TicketStub ticket={ticket} event={event}/><aside className="card"><h2>Receipt</h2><div className="summary-row"><span>Ticket</span><strong>{formatPaise(ticket.pricePaise)}</strong></div><div className="summary-row muted"><span>Fee</span><strong>{formatPaise(ticket.feePaise)}</strong></div><div className="tear-line"/><div className="summary-row total"><span>Paid</span><strong>{formatPaise(ticket.pricePaise+ticket.feePaise)}</strong></div>{refunds.length>0&&<div className="refund-status"><strong>Total refunded {formatPaise(refundTotal)}</strong>{refunds.map((refund)=><div className="refund-item" key={refund.id}><strong>{refund.label||refund.reason} · {formatPaise(refund.amountPaise)} · {refund.status}</strong><span>Promised {dateLabel(refund.promisedBy).split(' · ')[0]}</span><button className="secondary-button" onClick={()=>advance(refund.id)}>Advance refund status</button></div>)}</div>}{ticket.status==='valid'&&(canCancel(new Date(event.startsAt),new Date())?<button className="danger-button" onClick={()=>setConfirm(true)}>Cancel ticket</button>:<p className="field-error">Cancellation closes 6 hours before the show.</p>)}</aside></div>{confirm&&<div className="dialog-backdrop"><div className="dialog" role="dialog" aria-modal="true"><h2>Cancel seat {ticket.seat}?</h2><p>You receive {formatPaise(cancelRefundPaise(ticket.pricePaise))}. The fee is not returned.</p><button className="danger-button" onClick={cancel}>Confirm cancellation</button><button className="secondary-button" onClick={()=>setConfirm(false)}>Keep ticket</button></div></div>}<div className="ticket-actions"><button className="secondary-button" onClick={calendar}>Add to calendar</button><button className="secondary-button" onClick={()=>window.print()}>Download or print</button></div></div>
+    const calendar=()=>{
+      const start=new Date(event.startsAt).toISOString().replace(/[-:]/g,'').replace('.000Z','Z')
+      const end=new Date(new Date(event.startsAt).getTime()+7200000).toISOString().replace(/[-:]/g,'').replace('.000Z','Z')
+      const text=`BEGIN:VCALENDAR\nVERSION:2.0\nBEGIN:VEVENT\nSUMMARY:${event.title}\nLOCATION:${event.venue}, ${event.city}\nDTSTART:${start}\nDTEND:${end}\nEND:VEVENT\nEND:VCALENDAR`
+      const url=URL.createObjectURL(new Blob([text],{type:'text/calendar'}))
+      const anchor=document.createElement('a')
+      anchor.href=url
+      anchor.download=`${event.title}.ics`
+      anchor.click()
+      URL.revokeObjectURL(url)
+    }
+    return <div className="page ticket-detail-page">
+      <Link className="back-link" to="/tickets"><ArrowLeft size={18}/>My tickets</Link>
+      {actionError&&<div className="error-banner" role="alert">{actionError}</div>}
+      {ticket.status==='valid'&&ticket.showChanged&&<section className="success-note show-changed-notice" role="status">
+        <p>This show has changed.</p>
+        <button className="primary-button" onClick={()=>setRefundConfirm(true)}>Get full refund</button>
+      </section>}
+      <div className="detail-layout">
+        <TicketStub ticket={ticket} event={event}/>
+        <aside className="card">
+          <h2>Receipt</h2>
+          <div className="summary-row"><span>Ticket</span><strong>{formatPaise(ticket.pricePaise)}</strong></div>
+          <div className="summary-row muted"><span>Fee</span><strong>{formatPaise(ticket.feePaise)}</strong></div>
+          <div className="tear-line"/>
+          <div className="summary-row total"><span>Paid</span><strong>{formatPaise(ticket.pricePaise+ticket.feePaise)}</strong></div>
+          {refunds.length>0&&<div className="refund-status">
+            <strong>Total refunded {formatPaise(refundTotal)}</strong>
+            {refunds.map((refund)=><div className="refund-item" key={refund.id}>
+              <strong>{refund.label||refund.reason} · {formatPaise(refund.amountPaise)} · {refund.status}</strong>
+              <span>Promised {dateLabel(refund.promisedBy).split(' · ')[0]}</span>
+              <button className="secondary-button" onClick={()=>advance(refund.id)}>Advance refund status</button>
+            </div>)}
+          </div>}
+          {ticket.status==='valid'&&(canCancel(new Date(event.startsAt),new Date())
+            ?<button className="danger-button" onClick={()=>setConfirm(true)}>Cancel ticket</button>
+            :<p className="field-error">Cancellation closes 6 hours before the show.</p>)}
+        </aside>
+      </div>
+      {confirm&&<div className="dialog-backdrop"><div className="dialog" role="dialog" aria-modal="true">
+        <h2>Cancel seat {ticket.seat}?</h2>
+        <p>You receive {formatPaise(cancelRefundPaise(ticket.pricePaise))}. The fee is not returned.</p>
+        <button className="danger-button" onClick={cancel}>Confirm cancellation</button>
+        <button className="secondary-button" onClick={()=>setConfirm(false)}>Keep ticket</button>
+      </div></div>}
+      {refundConfirm&&<div className="dialog-backdrop"><div className="dialog" role="dialog" aria-modal="true" aria-labelledby="changed-refund-title">
+        <h2 id="changed-refund-title">Get a full refund?</h2>
+        <p>You will receive {formatPaise(ticket.pricePaise+ticket.feePaise)} for your ticket and fee. Your seat will be released.</p>
+        <button className="primary-button" onClick={claimFullRefund}>Confirm full refund</button>
+        <button className="secondary-button" onClick={()=>setRefundConfirm(false)}>Keep ticket</button>
+      </div></div>}
+      <div className="ticket-actions">
+        <button className="secondary-button" onClick={calendar}>Add to calendar</button>
+        <button className="secondary-button" onClick={()=>window.print()}>Download or print</button>
+      </div>
+    </div>
   }
 
   function Settings({data,update,account,choice,setChoice}) {
@@ -586,7 +659,11 @@ function Checkout({data,update,account}) {
     const [pendingPublish,setPendingPublish]=useState(null)
     const [publishingId,setPublishingId]=useState('')
     const [publishError,setPublishError]=useState('')
+    const [pendingCancel,setPendingCancel]=useState(null)
+    const [cancellingId,setCancellingId]=useState('')
+    const [cancelError,setCancelError]=useState('')
     const publishing=useRef(false)
+    const cancelling=useRef(false)
     const events=data.events.filter((event)=>event.organiserId===account.id)
     const counts={
       all:events.length,
@@ -630,12 +707,39 @@ function Checkout({data,update,account}) {
       }
     }
 
+    const confirmCancelEvent=async()=>{
+      if(!pendingCancel||cancelling.current)return
+      const eventToCancel=pendingCancel
+      const refundIds=Object.fromEntries(data.tickets
+        .filter((ticket)=>ticket.eventId===eventToCancel.id&&ticket.status==='valid')
+        .map((ticket)=>[ticket.id,code('REF')]))
+      cancelling.current=true
+      setCancellingId(eventToCancel.id)
+      setCancelError('')
+      try{
+        await update((draft)=>cancelOrganiserEvent(draft,{
+          eventId:eventToCancel.id,
+          organiserId:account.id,
+          refundIds,
+        }))
+        setPendingCancel(null)
+      }catch(error){
+        const detail=error instanceof Error?error.message:'Unknown error'
+        setCancelError(`Event could not be cancelled: ${detail}`)
+        setPendingCancel(null)
+      }finally{
+        cancelling.current=false
+        setCancellingId('')
+      }
+    }
+
     return <div className="page organiser-page">
       <div className="page-heading">
         <div><span className="eyebrow">Organiser</span><h1>Dashboard</h1></div>
         <button className="primary-button" onClick={()=>navigate('/organiser/events/new')}>Create event</button>
       </div>
       {publishError&&<div className="error-banner organiser-publish-error" role="alert">{publishError}</div>}
+      {cancelError&&<div className="error-banner organiser-publish-error" role="alert">{cancelError}</div>}
       <div className="organiser-filters" role="group" aria-label="Filter events">
         {filters.map(([value,label])=><button
           key={value}
@@ -669,7 +773,10 @@ function Checkout({data,update,account}) {
               <button className="secondary-button" onClick={()=>navigate(`/organiser/events/${event.id}`)}>{isDraft?'Edit draft':'Edit event'}</button>
               {isDraft
                 ?<button className="primary-button" disabled={publishingId===event.id} onClick={()=>setPendingPublish(event)}>{publishingId===event.id?'Publishing...':'Publish'}</button>
-                :<Link className="secondary-button" to="/organiser/checkin">Check in</Link>}
+                :event.status==='published'
+                  ?<Link className="secondary-button" to={`/organiser/checkin?event=${encodeURIComponent(event.id)}`}>Check in</Link>
+                  :null}
+              {event.status==='published'&&<button className="danger-button" disabled={cancellingId===event.id} onClick={()=>setPendingCancel(event)}>{cancellingId===event.id?'Cancelling...':'Cancel event'}</button>}
             </div>
           </article>
         })}</div>}
@@ -679,6 +786,12 @@ function Checkout({data,update,account}) {
         <p>Customers will be able to find and book this event once it is published.</p>
         <button className="primary-button" disabled={publishingId===pendingPublish.id} onClick={()=>void publishDraft()}>{publishingId===pendingPublish.id?'Publishing...':'Confirm publish'}</button>
         <button className="secondary-button" disabled={publishingId===pendingPublish.id} onClick={()=>setPendingPublish(null)}>Cancel</button>
+      </section></div>}
+      {pendingCancel&&<div className="dialog-backdrop"><section className="dialog" role="dialog" aria-modal="true" aria-labelledby="cancel-event-title">
+        <h2 id="cancel-event-title">Cancel {pendingCancel.title}?</h2>
+        <p>Customers will no longer be able to book this event. Valid tickets will be cancelled and refunded in full, including fees. Active holds and the waitlist will be closed.</p>
+        <button className="danger-button" disabled={cancellingId===pendingCancel.id} onClick={()=>void confirmCancelEvent()}>{cancellingId===pendingCancel.id?'Cancelling...':'Confirm cancellation'}</button>
+        <button className="secondary-button" disabled={cancellingId===pendingCancel.id} onClick={()=>setPendingCancel(null)}>Keep event</button>
       </section></div>}
     </div>
   }
@@ -750,6 +863,7 @@ function Checkout({data,update,account}) {
       setSaveError('')
       try{
         await update((draft)=>{
+          if(status==='published')return publishEvent(draft,event)
           draft.events=upsertEvent(draft.events,event)
           return draft
         })
@@ -816,11 +930,7 @@ function Checkout({data,update,account}) {
         return
       }
       const isNewEvent=!eventId||location.state?.createdNewEvent===true
-      if(status==='published'&&sold&&existing&&(
-        existing.startsAt!==event.startsAt||
-        existing.venue!==event.venue||
-        existing.language!==event.language
-      )){
+      if(status==='published'&&sold&&existing&&hasMaterialShowChange(existing,event)){
         setPendingPublish({event,isNewEvent})
         return
       }
@@ -864,28 +974,133 @@ function Checkout({data,update,account}) {
       </form>
       {pendingPublish&&<div className="dialog-backdrop"><section className="dialog" role="dialog" aria-modal="true" aria-labelledby="sold-change-title">
         <h2 id="sold-change-title">Publish changes to sold tickets?</h2>
-        <p>Date, time, venue or language has changed while tickets are sold. Ticket holders can claim a full refund.</p>
+        <p>Date, time, venue, city or language has changed while tickets are sold. Ticket holders can claim a full refund.</p>
         <button className="primary-button" disabled={busyAction!==null} onClick={confirmPublish}>{busyAction==='published'?'Publishing...':'Confirm publish'}</button>
         <button className="secondary-button" disabled={busyAction!==null} onClick={()=>setPendingPublish(null)}>Cancel</button>
       </section></div>}
     </div>
   }
-  function CheckIn({data,update}) {
-    const [codeValue,setCodeValue]=useState('');const [result,setResult]=useState('');const video=useRef(null);const scanner=useRef(null);const location=useLocation();useEffect(()=>()=>scanner.current?.stop(),[])
+  function CheckIn({data,update,account}) {
+    const [codeValue,setCodeValue]=useState('')
+    const [result,setResult]=useState('')
+    const [checking,setChecking]=useState(false)
+    const [cameraActive,setCameraActive]=useState(false)
+    const video=useRef(null)
+    const scanner=useRef(null)
+    const checkingRef=useRef(false)
+    const dataRef=useRef(data)
+    const selectedEventRef=useRef('')
+    const checkRef=useRef(null)
+    const location=useLocation()
+    const navigate=useNavigate()
+    const [searchParams]=useSearchParams()
+    const publishedEvents=data.events.filter((event)=>event.organiserId===account.id&&isCustomerVisibleEvent(event))
+    const requestedEventId=searchParams.get('event')
+    const selectedEvent=publishedEvents.find((event)=>event.id===requestedEventId)||publishedEvents[0]
+
     const check=async(value)=>{
-      const eventId=new URLSearchParams(location.search).get('event')||data.events.find(isCustomerVisibleEvent)?.id
-      const event=data.events.find((item)=>item.id===eventId)
-      if(!isCustomerVisibleEvent(event)){setResult('Page not found');return}
-      const ticket=data.tickets.find((item)=>item.code===value.trim())
-      if(!ticket){setResult('Not found');return}
-      if(ticket.status==='cancelled'){setResult('Cancelled');return}
-      if(ticket.status==='used'){setResult('Already used');return}
-      if(ticket.eventId!==event.id){setResult('Wrong event');return}
-      await update((draft)=>{const draftTicket=draft.tickets.find((item)=>item.id===ticket.id);checkInOnce(draftTicket);return draft})
-      setResult('Valid')
+      if(checkingRef.current)return
+      const currentCode=String(value??'').trim().toUpperCase()
+      const eventId=selectedEventRef.current
+      const currentOutcome=checkInTicket(dataRef.current,{code:currentCode,eventId})
+      if(currentOutcome.result!=='Valid'){
+        setResult(currentOutcome.result)
+        return
+      }
+
+      checkingRef.current=true
+      setChecking(true)
+      try{
+        let outcome='Valid'
+        await update((draft)=>{
+          const transition=checkInTicket(draft,{code:currentCode,eventId})
+          outcome=transition.result
+          return transition.data
+        })
+        setResult(outcome)
+      }catch(error){
+        const detail=error instanceof Error?error.message:'Unknown error'
+        setResult(`Ticket could not be checked in: ${detail}`)
+      }finally{
+        checkingRef.current=false
+        setChecking(false)
+      }
     }
-    const start=async()=>{if(!window.isSecureContext){setResult('Camera needs localhost or HTTPS. Use manual entry.');return}try{scanner.current=new QrScanner(video.current,(scan)=>{const value=typeof scan==='string'?scan:scan.data;check(value);scanner.current?.stop()},{returnDetailedScanResult:true});await scanner.current.start()}catch{setResult('Camera access was refused or unavailable. Use manual entry.')}}
-    return <div className="page checkin-page"><Link className="back-link" to="/organiser"><ArrowLeft size={18}/>Dashboard</Link><h1>Entry scan</h1><div className="checkin-layout"><section className="card camera-card"><video ref={video} muted/><button className="primary-button" onClick={start}>Start camera</button></section><section className="card"><h2>Manual entry</h2><label>Ticket code<input value={codeValue} onChange={(e)=>setCodeValue(e.target.value)}/></label><button className="primary-button" onClick={()=>check(codeValue)}>Check ticket</button>{result&&<div className="scan-result" role="status">{result}</div>}</section></div></div>
+    useEffect(()=>{
+      dataRef.current=data
+      selectedEventRef.current=selectedEvent?.id||''
+      checkRef.current=check
+    })
+    useEffect(()=>()=> {
+      if(!scanner.current)return
+      scanner.current.stop()
+      scanner.current.destroy()
+      scanner.current=null
+    },[])
+
+    const start=async()=>{
+      if(!window.isSecureContext){
+        setResult('Camera needs localhost or HTTPS. Use manual entry.')
+        return
+      }
+      try{
+        if(!scanner.current){
+          scanner.current=new QrScanner(video.current,(scan)=>{
+            const value=typeof scan==='string'?scan:scan.data
+            scanner.current?.stop()
+            setCameraActive(false)
+            void checkRef.current(value)
+          },{returnDetailedScanResult:true})
+        }
+        await scanner.current.start()
+        setCameraActive(true)
+        setResult('')
+      }catch(error){
+        if(scanner.current){
+          scanner.current.stop()
+          scanner.current.destroy()
+          scanner.current=null
+        }
+        setCameraActive(false)
+        const detail=error instanceof Error?error.message:'Camera access was refused or unavailable'
+        setResult(`Camera unavailable: ${detail}. Use manual entry.`)
+      }
+    }
+
+    const selectEvent=(eventId)=>{
+      setResult('')
+      const next=new URLSearchParams(location.search)
+      next.set('event',eventId)
+      navigate({pathname:location.pathname,search:`?${next.toString()}`},{replace:true})
+    }
+
+    if(!selectedEvent)return <div className="page checkin-page">
+      <Link className="back-link" to="/organiser"><ArrowLeft size={18}/>Dashboard</Link>
+      <h1>Entry scan</h1>
+      <div className="empty-state"><h2>No published events to scan</h2></div>
+    </div>
+
+    return <div className="page checkin-page">
+      <Link className="back-link" to="/organiser"><ArrowLeft size={18}/>Dashboard</Link>
+      <h1>Entry scan</h1>
+      <label className="checkin-event-select">Event
+        <select value={selectedEvent.id} onChange={(event)=>selectEvent(event.target.value)}>
+          {publishedEvents.map((event)=><option key={event.id} value={event.id}>{event.title}</option>)}
+        </select>
+      </label>
+      <div className="checkin-layout">
+        <section className="card camera-card">
+          <video ref={video} muted/>
+          <button className="primary-button" disabled={cameraActive||checking} onClick={start}>{cameraActive?'Camera active':'Start camera'}</button>
+        </section>
+        <section className="card">
+          <h2>Manual entry</h2>
+          <label>Ticket code<input value={codeValue} onChange={(event)=>setCodeValue(event.target.value.toUpperCase())}/></label>
+          <button className="primary-button" disabled={checking||!codeValue.trim()} onClick={()=>void check(codeValue)}>{checking?'Checking...':'Check ticket'}</button>
+          {result&&<div className="scan-result" role="status">{result}</div>}
+        </section>
+      </div>
+    </div>
   }
   function NotFound(){return <div className="page empty-state"><h1>Page not found</h1><p>The page you requested does not exist.</p><Link className="primary-button" to="/">Go home</Link></div>}
 

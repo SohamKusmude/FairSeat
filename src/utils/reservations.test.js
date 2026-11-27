@@ -2,6 +2,7 @@ import { describe, expect, it } from 'vitest'
 import {
   acceptWaitlistOffer,
   cancelTicket,
+  claimShowChangeRefund,
   completeHold,
   createSeatHold,
   getActiveWaitlistEntry,
@@ -256,6 +257,50 @@ describe('reservation state transitions', () => {
     expect(cancelled.waitlists.waiting.status).toBe('offered')
     expect(cancelled.waitlists.waiting.rescueTicketId).toBe('original')
     expect(cancelled.events[0].seats.A[1]).toBe('offered')
+  })
+
+  it('gives a changed-show ticket a one-time full refund without a resale bonus', () => {
+    const source = data({
+      events: [event({ A: { 1: 'booked' } })],
+      tickets: [{
+        id: 'changed-ticket',
+        accountId: 'owner',
+        eventId: 'show',
+        seat: 'A1',
+        pricePaise: 20000,
+        feePaise: 1000,
+        status: 'valid',
+        showChanged: true,
+      }],
+      waitlists: {
+        waiting: {
+          id: 'waiting',
+          eventId: 'show',
+          accountId: 'buyer',
+          status: 'waiting',
+          joinedAt: new Date(NOW - 1000).toISOString(),
+        },
+      },
+    })
+
+    const refunded = claimShowChangeRefund(source, {
+      ticketId: 'changed-ticket',
+      refundId: 'changed-refund',
+      now: NOW,
+    })
+
+    expect(refunded.tickets[0].status).toBe('cancelled')
+    expect(refunded.refunds['changed-refund'].amountPaise).toBe(21000)
+    expect(refunded.refunds['changed-refund'].reason).toBe('show-changed')
+    expect(refunded.waitlists.waiting.status).toBe('offered')
+    expect(refunded.waitlists.waiting.rescueTicketId).toBeNull()
+    expect(refunded.events[0].seats.A[1]).toBe('offered')
+    expect(getTicketRefundTotalPaise(refunded, 'changed-ticket')).toBe(21000)
+    expect(() => claimShowChangeRefund(refunded, {
+      ticketId: 'changed-ticket',
+      refundId: 'second-refund',
+      now: NOW + 1000,
+    })).toThrow('A full refund is not available')
   })
 
   it('keeps accepted offers active until payment and adds one 40% seat-resale refund', () => {

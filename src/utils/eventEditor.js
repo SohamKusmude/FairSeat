@@ -54,6 +54,25 @@ export function upsertEvent(events, event) {
   return events.map((item, itemIndex) => itemIndex === index ? event : item)
 }
 
+export function hasMaterialShowChange(existing, updated) {
+  return ['startsAt', 'venue', 'city', 'language'].some((field) => existing[field] !== updated[field])
+}
+
+export function publishEvent(data, event, now = Date.now()) {
+  const existing = data.events.find((item) => item.id === event.id)
+  if (existing && hasMaterialShowChange(existing, event)) {
+    const changedAt = new Date(now).toISOString()
+    for (const ticket of data.tickets) {
+      if (ticket.eventId === event.id && ticket.status === 'valid') {
+        ticket.showChanged = true
+        ticket.showChangedAt = changedAt
+      }
+    }
+  }
+  data.events = upsertEvent(data.events, event)
+  return data
+}
+
 export function validateEventForPublish(event, now = Date.now()) {
   const errors = {}
   if (!event.title?.trim()) errors.title = 'Enter a title'

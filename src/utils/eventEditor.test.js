@@ -3,7 +3,9 @@ import {
   getEventStartsAt,
   getIndiaDateTimeInputs,
   hasEventChanges,
+  hasMaterialShowChange,
   isCustomerVisibleEvent,
+  publishEvent,
   upsertEvent,
   validateEventForPublish,
 } from './eventEditor'
@@ -84,6 +86,34 @@ describe('organiser event editor helpers', () => {
     expect(isCustomerVisibleEvent({ status: 'draft' })).toBe(false)
     expect(isCustomerVisibleEvent({ status: 'cancelled' })).toBe(false)
     expect(isCustomerVisibleEvent(undefined)).toBe(false)
+  })
+
+  it('flags only still-valid tickets when a material show detail changes', () => {
+    const event = {
+      id: 'event-1',
+      status: 'published',
+      startsAt: '2026-12-20T13:00:00.000Z',
+      venue: 'Old venue',
+      city: 'Pune',
+      language: 'Hindi',
+    }
+    const data = {
+      events: [event],
+      tickets: [
+        { id: 'valid', eventId: event.id, status: 'valid' },
+        { id: 'used', eventId: event.id, status: 'used' },
+        { id: 'cancelled', eventId: event.id, status: 'cancelled' },
+      ],
+    }
+    const updated = { ...event, city: 'Mumbai' }
+
+    expect(hasMaterialShowChange(event, updated)).toBe(true)
+    publishEvent(data, updated, Date.parse('2026-11-27T12:00:00.000Z'))
+
+    expect(data.tickets[0].showChanged).toBe(true)
+    expect(data.tickets[0].showChangedAt).toBe('2026-11-27T12:00:00.000Z')
+    expect(data.tickets[1].showChanged).toBeUndefined()
+    expect(data.tickets[2].showChanged).toBeUndefined()
   })
 
   it('rejects fractional row and seat counts', () => {

@@ -34,9 +34,9 @@ export function canHoldSeat(state) {
   return state === 'available'
 }
 
-export function checkInOnce(ticket) {
+export function checkInOnce(ticket, now = new Date()) {
   if (ticket.status !== 'valid') return false
   ticket.status = 'used'
-  ticket.checkedInAt = new Date().toISOString()
+  ticket.checkedInAt = now.toISOString()
   return true
 }
