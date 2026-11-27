@@ -61,10 +61,10 @@ export function validateEventForPublish(event, now = Date.now()) {
 
   const startsAt = event.startsAt ? new Date(event.startsAt).getTime() : Number.NaN
   if (!Number.isFinite(startsAt) || startsAt <= now) errors.date = 'Use a future date and time'
-  if (!Number.isFinite(Number(event.rows)) || Number(event.rows) < 1 || Number(event.rows) > 10) {
+  if (!Number.isInteger(Number(event.rows)) || Number(event.rows) < 1 || Number(event.rows) > 10) {
     errors.rows = 'Use 1 to 10 rows'
   }
-  if (!Number.isFinite(Number(event.seatsPerRow)) || Number(event.seatsPerRow) < 1 || Number(event.seatsPerRow) > 12) {
+  if (!Number.isInteger(Number(event.seatsPerRow)) || Number(event.seatsPerRow) < 1 || Number(event.seatsPerRow) > 12) {
     errors.perRow = 'Use 1 to 12 seats'
   }
   if (!Number.isFinite(Number(event.pricePaise)) || Number(event.pricePaise) < 100) {

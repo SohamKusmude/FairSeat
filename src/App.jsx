@@ -1,13 +1,14 @@
-import { useEffect, useRef, useState } from 'react'
+import { Component, useEffect, useRef, useState } from 'react'
 import { BrowserRouter, Link, Navigate, Route, Routes, useLocation, useNavigate, useParams } from 'react-router-dom'
 import { ArrowLeft, CalendarDays, Check, ChevronRight, Clock3, MapPin, Moon, Search, Settings as SettingsIcon, Share2, Sun, Ticket, UserRound, X } from 'lucide-react'
 import QRCode from 'qrcode'
 import QrScanner from 'qr-scanner'
 import bcrypt from 'bcryptjs'
 import './App.css'
-import { loadDemoData, resetDemoData, saveDemoData } from './services/demoStore'
+import { DEMO_STORAGE_KEY, loadDemoData, resetDemoData, saveDemoData } from './services/demoStore'
 import { feePaise, finalPricePaise, formatPaise } from './utils/money'
 import { canCancel, cancelRefundPaise, holdExpiry, offerExpiry, canOffer, checkInOnce, canChooseSeatCount } from './utils/rules'
+import { createSeatLayout, getSeatRows, isEventSoldOut, sortSeatLabels } from './utils/seatMap'
 import {
   getEventStartsAt,
   getIndiaDateTimeInputs,
@@ -17,7 +18,6 @@ import {
   validateEventForPublish,
 } from './utils/eventEditor'
 
-const DATA_KEY = 'fairseat.demo.v2'
 function code(prefix) {
   const bytes = new Uint8Array(12)
   crypto.getRandomValues(bytes)
@@ -41,7 +41,7 @@ function useData() {
   const [data, setData] = useState(loadDemoData)
   useEffect(() => {
     const custom = (event) => setData(event.detail || loadDemoData())
-    const storage = (event) => { if (event.key === DATA_KEY) setData(loadDemoData()) }
+    const storage = (event) => { if (event.key === DEMO_STORAGE_KEY) setData(loadDemoData()) }
     window.addEventListener('fairseat-data', custom)
     window.addEventListener('storage', storage)
     return () => { window.removeEventListener('fairseat-data', custom); window.removeEventListener('storage', storage) }
@@ -64,6 +64,25 @@ function useTheme() {
     document.documentElement.dataset.theme = applied
   }, [choice])
   return [choice, setChoice]
+}
+
+class RouteErrorBoundary extends Component {
+  state = { hasError: false }
+
+  static getDerivedStateFromError() {
+    return { hasError: true }
+  }
+
+  componentDidCatch(error, info) {
+    console.error('Page rendering failed', error, info)
+  }
+
+  render() {
+    if (this.state.hasError) {
+      return <div className="page empty-state error-fallback"><h1>Something went wrong</h1><Link className="primary-button" to="/">Go home</Link></div>
+    }
+    return this.props.children
+  }
 }
 
 function Shell() {
@@ -101,28 +120,30 @@ function Shell() {
         </div>
       )}
       <main>
-        <Routes>
-          <Route path="/" element={<Home data={data} update={update} />} />
-          <Route path="/events/:id" element={<SeatMap data={data} update={update} account={account} />} />
-          <Route path="/checkout/:holdId" element={<Checkout data={data} update={update} account={account} />} />
-          <Route path="/booking/:id" element={<Booking data={data} />} />
-          <Route path="/tickets" element={<Tickets data={data} update={update} account={account} />} />
-          <Route path="/tickets/:id" element={<TicketDetail data={data} update={update} account={account} />} />
-          <Route path="/settings" element={<Settings data={data} update={update} account={account} choice={choice} setChoice={setChoice} />} />
-          <Route path="/signin" element={<Auth data={data} update={update} mode="signin" />} />
-          <Route path="/register" element={<Auth data={data} update={update} mode="register" />} />
-          <Route path="/forgot-password" element={<Forgot data={data} update={update} />} />
-          <Route path="/reset-password" element={<Reset data={data} update={update} />} />
-          <Route path="/help" element={<Policy type="help" reset={() => resetDemoData()} />} />
-          <Route path="/terms" element={<Policy type="terms" />} />
-          <Route path="/privacy" element={<Policy type="privacy" />} />
-          <Route path="/refund-rules" element={<Policy type="refund" />} />
-          <Route path="/organiser" element={<OrganiserGuard account={account}><Organiser data={data} update={update} account={account} /></OrganiserGuard>} />
-          <Route path="/organiser/events/new" element={<OrganiserGuard account={account}><EventEditor data={data} update={update} account={account} /></OrganiserGuard>} />
-          <Route path="/organiser/events/:id" element={<OrganiserGuard account={account}><EventEditor data={data} update={update} account={account} /></OrganiserGuard>} />
-          <Route path="/organiser/checkin" element={<OrganiserGuard account={account}><CheckIn data={data} update={update} /></OrganiserGuard>} />
-          <Route path="*" element={<NotFound />} />
-        </Routes>
+        <RouteErrorBoundary key={`${location.pathname}${location.search}`}>
+          <Routes>
+            <Route path="/" element={<Home data={data} update={update} />} />
+            <Route path="/events/:id" element={<SeatMap data={data} update={update} account={account} />} />
+            <Route path="/checkout/:holdId" element={<Checkout data={data} update={update} account={account} />} />
+            <Route path="/booking/:id" element={<Booking data={data} />} />
+            <Route path="/tickets" element={<Tickets data={data} update={update} account={account} />} />
+            <Route path="/tickets/:id" element={<TicketDetail data={data} update={update} account={account} />} />
+            <Route path="/settings" element={<Settings data={data} update={update} account={account} choice={choice} setChoice={setChoice} />} />
+            <Route path="/signin" element={<Auth data={data} update={update} mode="signin" />} />
+            <Route path="/register" element={<Auth data={data} update={update} mode="register" />} />
+            <Route path="/forgot-password" element={<Forgot data={data} update={update} />} />
+            <Route path="/reset-password" element={<Reset data={data} update={update} />} />
+            <Route path="/help" element={<Policy type="help" reset={() => resetDemoData()} />} />
+            <Route path="/terms" element={<Policy type="terms" />} />
+            <Route path="/privacy" element={<Policy type="privacy" />} />
+            <Route path="/refund-rules" element={<Policy type="refund" />} />
+            <Route path="/organiser" element={<OrganiserGuard account={account}><Organiser data={data} update={update} account={account} /></OrganiserGuard>} />
+            <Route path="/organiser/events/new" element={<OrganiserGuard account={account}><EventEditor data={data} update={update} account={account} /></OrganiserGuard>} />
+            <Route path="/organiser/events/:id" element={<OrganiserGuard account={account}><EventEditor data={data} update={update} account={account} /></OrganiserGuard>} />
+            <Route path="/organiser/checkin" element={<OrganiserGuard account={account}><CheckIn data={data} update={update} /></OrganiserGuard>} />
+            <Route path="*" element={<NotFound />} />
+          </Routes>
+        </RouteErrorBoundary>
       </main>
       <nav className="mobile-nav" aria-label="Primary navigation"><Link to="/" className={location.pathname === '/' ? 'active' : ''}><CalendarDays size={20} /><span>Events</span></Link><Link to="/tickets" className={location.pathname.startsWith('/tickets') ? 'active' : ''}><Ticket size={20} /><span>My tickets</span></Link><Link to="/settings" className={location.pathname === '/settings' ? 'active' : ''}><SettingsIcon size={20} /><span>Settings</span></Link></nav>
       <footer className="page-footer">Demo data: these shows are not real</footer>
@@ -151,23 +172,40 @@ function Home({ data, update }) {
   return <div className="page home-page"><div className="location-row"><div><span className="eyebrow">Discover local shows</span><h1>Find your next show</h1></div><label className="city-picker">City<select value={city} onChange={(e)=>{setCity(e.target.value);setVenue('All venues');try{localStorage.setItem('fairseat.city',e.target.value);localStorage.setItem('fairseat.venue','All venues')}catch{}}}><option>All cities</option><option>Pune</option><option>Mumbai</option></select></label></div>
     <label className="search-box"><Search size={18}/><span className="sr-only">Search events</span><input value={query} onChange={(e)=>setQuery(e.target.value)} placeholder="Search events, venues or cities"/></label>
     <div className="filter-row">{['All events','This week','Theatre','Music'].map((label)=><button key={label} className={chip===label?'filter active':'filter'} aria-pressed={chip===label} onClick={()=>setChip(label)}>{label}</button>)}<label className="venue-filter">Venue<select value={venue} onChange={(e)=>{setVenue(e.target.value);try{localStorage.setItem('fairseat.venue',e.target.value)}catch{}}}><option>All venues</option>{venues.map((item)=><option key={item}>{item}</option>)}</select></label></div>
-    {shown.length?<div className="event-grid">{shown.map((e)=>{const sold=Object.values(e.seats).every((row)=>Object.values(row).every((s)=>s==='booked'));return <Link key={e.id} className={`event-card ${e.type.toLowerCase()}`} to={`/events/${e.id}`}><div className="event-art"><span className="category">{e.type}</span><div className={`artwork ${e.type.toLoweredCase?.()||e.type.toLowerCase()}`}><i/><i/><i/></div></div><div className="event-content"><div><h2>{e.title}</h2><p><CalendarDays size={15}/>{dateLabel(e.startsAt)}</p><p><MapPin size={15}/>{e.venue}, {e.city}</p></div><div className="event-price"><span>{sold?'Sold out':'from'}</span><strong>{formatPaise(finalPricePaise(e.pricePaise))}</strong></div></div></Link>})}</div>:<div className="empty-state"><CalendarDays size={32}/><h2>No shows found</h2><p>Try another city, venue or filter.</p><button className="primary-button" onClick={clear}>Clear filters</button></div>}
+    {shown.length?<div className="event-grid">{shown.map((e)=>{const sold=isEventSoldOut(e);return <Link key={e.id} className={`event-card ${e.type.toLowerCase()}`} to={`/events/${e.id}`}><div className="event-art"><span className="category">{e.type}</span><div className={`artwork ${e.type.toLowerCase()}`}><i/><i/><i/></div></div><div className="event-content"><div><h2>{e.title}</h2><p><CalendarDays size={15}/>{dateLabel(e.startsAt)}</p><p><MapPin size={15}/>{e.venue}, {e.city}</p></div><div className="event-price"><span>{sold?'Sold out':'from'}</span><strong>{formatPaise(finalPricePaise(e.pricePaise))}</strong></div></div></Link>})}</div>:<div className="empty-state"><CalendarDays size={32}/><h2>No shows found</h2><p>Try another city, venue or filter.</p><button className="primary-button" onClick={clear}>Clear filters</button></div>}
   </div>
 }
 
 function SeatMap({data,update,account}) {
   const {id}=useParams(); const navigate=useNavigate(); const location=useLocation()
   const event=[...data.events,data.pastEvent].find((e)=>e.id===id)
-  const [selected,setSelected]=useState(()=>data.pendingSelection?.eventId===id?data.pendingSelection.seats:[]); const [error,setError]=useState(''); const [share,setShare]=useState('')
+  const [selected,setSelected]=useState(()=>data.pendingSelection?.eventId===id?sortSeatLabels(data.pendingSelection.seats):[]); const [error,setError]=useState(''); const [share,setShare]=useState('')
+  const seatScrollRef=useRef(null)
+  const seatMapRef=useRef(null)
+  const [seatMapOverflow,setSeatMapOverflow]=useState(false)
+  useEffect(()=>{
+    const viewport=seatScrollRef.current
+    if(!viewport)return undefined
+    const measure=()=>setSeatMapOverflow(viewport.scrollWidth>viewport.clientWidth)
+    measure()
+    const observer=typeof ResizeObserver==='undefined'?null:new ResizeObserver(measure)
+    observer?.observe(viewport)
+    if(seatMapRef.current)observer?.observe(seatMapRef.current)
+    window.addEventListener('resize',measure)
+    return ()=>{
+      observer?.disconnect()
+      window.removeEventListener('resize',measure)
+    }
+  },[event?.id,event?.seats])
   if(!isCustomerVisibleEvent(event))return <NotFound/>
-  const sold=Object.values(event.seats).every((row)=>Object.values(row).every((s)=>s==='booked'))
+  const soldOut=isEventSoldOut(event)
   const toggle=(row,number)=>{
     const label=`${row}${number}`; const state=event.seats[row][number]
     if(state==='held'||state==='booked'||state==='offered')return
     setSelected((current)=>{
       if(current.includes(label))return current.filter((item)=>item!==label)
       if(!canChooseSeatCount(current.length+1)){setError('You can choose up to 6 seats');return current}
-      return [...current,label].sort()
+      return sortSeatLabels([...current,label])
     })
   }
   const hold=async()=>{
@@ -183,7 +221,6 @@ function SeatMap({data,update,account}) {
     if(navigator.share){try{await navigator.share({title:event.title,text:`${event.title} at ${event.venue}`,url});return}catch(error){if(error?.name==='AbortError')return}}
     try{await navigator.clipboard.writeText(url);setShare('Link copied')}catch{setShare(url)}
   }
-  const soldOut=sold
   const total=selected.reduce((sum)=>sum+finalPricePaise(event.pricePaise),0)
   return (
     <div className="page seat-page">
@@ -194,10 +231,26 @@ function SeatMap({data,update,account}) {
       {soldOut?(
         <div className="sold-out-panel"><strong>Sold out</strong><button className="primary-button" onClick={async()=>{if(!account){navigate('/signin',{state:{from:`/events/${event.id}`}});return}await update((draft)=>{const exists=Object.values(draft.waitlists).some((entry)=>entry.eventId===event.id&&entry.accountId===account.id);if(!exists){const id=code('WAIT');draft.waitlists[id]={id,eventId:event.id,accountId:account.id,status:'waiting',joinedAt:new Date().toISOString()}}return draft});navigate('/tickets')}}>Join waitlist</button></div>
       ):(
-        <div className="seat-map-card"><div className="stage">Stage</div><div className="seat-map" role="grid">{['A','B','C','D','E'].map((row)=><div className="seat-row" key={row}><span>{row}</span>{[1,2,3,4,5,6,7,8].map((number)=>{const label=`${row}${number}`;const state=selected.includes(label)?'selected':event.seats[row][number];return <button key={label} className={`seat ${state}`} aria-label={`Seat ${label}, ${state}`} disabled={state==='held'||state==='booked'||state==='offered'} onClick={()=>toggle(row,number)}>{state==='selected'?<Check size={15}/>:state==='held'?<Clock3 size={13}/>:state==='booked'||state==='offered'?<X size={13}/>:number}</button>})}</div>)}</div><div className="seat-legend"><span><i className="available"/>Available</span><span><i className="selected"><Check size={9}/></i>Selected</span><span><i className="held"><Clock3 size={9}/></i>Held</span><span><i className="booked"><X size={9}/></i>Booked</span></div></div>
+        <div className="seat-map-card">
+          <div className="seat-map-scroll" ref={seatScrollRef}>
+            <div className="stage">Stage</div>
+            <div className="seat-map" role="grid" ref={seatMapRef}>
+              {getSeatRows(event.seats).map(({row,seats})=><div className="seat-row" key={row}>
+                <span>{row}</span>
+                {seats.map(({number,status})=>{
+                  const label=`${row}${number}`
+                  const state=selected.includes(label)?'selected':status
+                  return <button key={label} className={`seat ${state}`} aria-label={`Seat ${label}, ${state}`} disabled={state==='held'||state==='booked'||state==='offered'} onClick={()=>toggle(row,number)}>{state==='selected'?<Check size={15}/>:state==='held'?<Clock3 size={13}/>:state==='booked'||state==='offered'?<X size={13}/>:number}</button>
+                })}
+              </div>)}
+            </div>
+          </div>
+          {seatMapOverflow&&<p className="seat-map-hint">Swipe to see more seats</p>}
+          <div className="seat-legend"><span><i className="available"/>Available</span><span><i className="selected"><Check size={9}/></i>Selected</span><span><i className="held"><Clock3 size={9}/></i>Held</span><span><i className="booked"><X size={9}/></i>Booked</span></div>
+        </div>
       )}
       {error&&<div className="error-banner" role="alert">{error}</div>}
-      {selected.length>0&&<div className="booking-bar"><div><strong>{[...selected].sort().join(', ')}</strong><span>{selected.length} {selected.length===1?'seat':'seats'} · {formatPaise(total)}</span></div><button className="primary-button" onClick={hold}>Hold seats</button></div>}
+      {selected.length>0&&<div className="booking-bar"><div><strong>{sortSeatLabels(selected).join(', ')}</strong><span>{selected.length} {selected.length===1?'seat':'seats'} · {formatPaise(total)}</span></div><button className="primary-button" onClick={hold}>Hold seats</button></div>}
     </div>
   )
 }
@@ -215,7 +268,7 @@ function Checkout({data,update,account}) {
     const ticketPrice=hold.seats.length*event.pricePaise; const fee=hold.seats.length*feePaise(event.pricePaise); const total=ticketPrice+fee
     const release=async()=>{await update((draft)=>{const e=draft.events.find((item)=>item.id===event.id);hold.seats.forEach((label)=>{e.seats[label[0]][Number(label.slice(1))]='available'});delete draft.holds[holdId];return draft});navigate(`/events/${event.id}`)}
     const pay=async(success)=>{if(busy)return;if(!success)return;setBusy(true);const bookingId=code('BOOK');await update((draft)=>{const e=draft.events.find((item)=>item.id===event.id);hold.seats.forEach((label)=>{e.seats[label[0]][Number(label.slice(1))]='booked'});draft.bookings[bookingId]={id:bookingId,eventId:event.id,accountId:account.id,seats:[...hold.seats],amountPaise:total,createdAt:new Date().toISOString()};hold.seats.forEach((seat)=>draft.tickets.push({id:code('TKT'),code:code('TKT'),accountId:account.id,eventId:event.id,seat,pricePaise:event.pricePaise,feePaise:feePaise(event.pricePaise),status:'valid',bookingId}));delete draft.holds[holdId];return draft});navigate(`/booking/${bookingId}`)}
-    return <div className="page checkout-page"><Link className="back-link" to={`/events/${event.id}`}><ArrowLeft size={18}/>Back to seats</Link><h1>Checkout</h1><div className="checkout-layout"><section className="card"><h2>Order summary</h2><p>{hold.seats.sort().join(', ')}</p><div className="summary-row"><span>Tickets</span><strong>{formatPaise(ticketPrice)}</strong></div><div className="summary-row muted"><span>5% fee</span><strong>{formatPaise(fee)}</strong></div><div className="tear-line"/><div className="summary-row total"><span>Total</span><strong>{formatPaise(total)}</strong></div></section><section className="card"><h2>Demo payment</h2><p className="hold-timer"><Clock3 size={16}/>Hold expires in {remaining}</p><div className="cancel-rule"><strong>Cancellation refund</strong><p>Cancel until 6 hours before the show. 50% of the ticket price; the fee is not returned.</p></div><button className="primary-button" disabled={busy} onClick={()=>pay(true)}>{busy?'Processing…':'Simulate successful payment'}</button><button className="secondary-button full" onClick={()=>pay(false)}>Simulate failed payment</button><button className="text-button" onClick={release}>Release seats</button></section></div></div>
+    return <div className="page checkout-page"><Link className="back-link" to={`/events/${event.id}`}><ArrowLeft size={18}/>Back to seats</Link><h1>Checkout</h1><div className="checkout-layout"><section className="card"><h2>Order summary</h2><p>{sortSeatLabels(hold.seats).join(', ')}</p><div className="summary-row"><span>Tickets</span><strong>{formatPaise(ticketPrice)}</strong></div><div className="summary-row muted"><span>5% fee</span><strong>{formatPaise(fee)}</strong></div><div className="tear-line"/><div className="summary-row total"><span>Total</span><strong>{formatPaise(total)}</strong></div></section><section className="card"><h2>Demo payment</h2><p className="hold-timer"><Clock3 size={16}/>Hold expires in {remaining}</p><div className="cancel-rule"><strong>Cancellation refund</strong><p>Cancel until 6 hours before the show. 50% of the ticket price; the fee is not returned.</p></div><button className="primary-button" disabled={busy} onClick={()=>pay(true)}>{busy?'Processing…':'Simulate successful payment'}</button><button className="secondary-button full" onClick={()=>pay(false)}>Simulate failed payment</button><button className="text-button" onClick={release}>Release seats</button></section></div></div>
   }
 
   function QR({value,compact=false}) {
@@ -540,14 +593,7 @@ function Checkout({data,update,account}) {
       const perRow=Number(form.perRow)
       const startsAt=getEventStartsAt(form.date,form.time,existing?.startsAt)
       const mapUrl=eventMapUrl(existing,form.venue,form.city)
-      const seats={}
-      for(let rowIndex=0;rowIndex<rows;rowIndex+=1){
-        const row=String.fromCharCode(65+rowIndex)
-        seats[row]={}
-        for(let number=1;number<=perRow;number+=1){
-          seats[row][number]=existing?.seats[row]?.[number]||'available'
-        }
-      }
+      const seats=createSeatLayout(rows,perRow,existing?.seats)
       const event={
         id:existing?.id||code('EVT'),
         title:form.title.trim(),

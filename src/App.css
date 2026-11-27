@@ -51,3 +51,13 @@ button:disabled{opacity:.55;cursor:not-allowed}.app-shell{min-height:100vh;paddi
   .shared-header,.mobile-nav,.ticket-actions,.page-footer,.back-link{display:none!important}.app-shell{padding:0}.page{max-width:none;padding:0}.ticket-stub{break-inside:avoid}
 }
 .settings-page>.danger-button{margin-bottom:16px}
+.seat-map-card{overflow:hidden}
+.seat-map-scroll{max-width:100%;overflow-x:auto;overscroll-behavior-x:contain}
+.seat-map{width:max-content;min-width:100%}
+.seat-row{display:flex;align-items:center;gap:8px;justify-content:center}
+.seat-row>span{width:24px;flex:0 0 24px}
+.seat-map-hint{margin:8px 0 0;color:var(--muted);font-size:12px;text-align:center}
+@media(max-width:767px){
+  .booking-bar{bottom:calc(max(8px,env(safe-area-inset-bottom)) + 72px)}
+  .seat-page{padding-bottom:calc(160px + max(8px,env(safe-area-inset-bottom)))}
+}

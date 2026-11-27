@@ -85,4 +85,21 @@ describe('organiser event editor helpers', () => {
     expect(isCustomerVisibleEvent({ status: 'cancelled' })).toBe(false)
     expect(isCustomerVisibleEvent(undefined)).toBe(false)
   })
+
+  it('rejects fractional row and seat counts', () => {
+    const now = Date.parse('2026-11-27T12:00:00.000Z')
+    const event = {
+      title: 'A show',
+      venue: 'A venue',
+      startsAt: '2026-12-20T13:00:00.000Z',
+      rows: '3.5',
+      seatsPerRow: '8.5',
+      pricePaise: 20000,
+    }
+
+    expect(validateEventForPublish(event, now)).toEqual({
+      rows: 'Use 1 to 10 rows',
+      perRow: 'Use 1 to 12 seats',
+    })
+  })
 })
