@@ -7,7 +7,7 @@ describe('demo seed', () => {
   it('uses the current data version and the fixed Santoor date in IST', () => {
     const seed = makeSeed(new Date('2026-11-27T10:00:00.000Z'))
     const santoor = seed.events.find((event) => event.id === 'santoor-evening')
-    expect(DEMO_STORAGE_KEY).toBe('fairseat.demo.v4')
+    expect(DEMO_STORAGE_KEY).toBe('fairseat.demo.v5')
     expect(seed.version).toBe(DEMO_DATA_VERSION)
     expect(santoor.startsAt).toBe('2026-12-20T13:00:00.000Z')
   })

@@ -1,7 +1,25 @@
 import bcrypt from 'bcryptjs'
 
-export const DEMO_DATA_VERSION = 4
+export const DEMO_DATA_VERSION = 5
 export const DEMO_STORAGE_KEY = `fairseat.demo.v${DEMO_DATA_VERSION}`
+const TAB_SESSION_KEY = 'fairseat.tab-session'
+
+function getTabSession() {
+  try {
+    const raw = sessionStorage.getItem(TAB_SESSION_KEY)
+    if (!raw) return null
+    const session = JSON.parse(raw)
+    return typeof session?.accountId === 'string' && session.keep === false ? session : null
+  } catch {
+    return null
+  }
+}
+
+function restoreSession(data) {
+  const savedSession = data.session?.keep === true ? data.session : getTabSession()
+  const accountExists = savedSession && data.accounts.some((account) => account.id === savedSession.accountId)
+  return { ...data, session: accountExists ? savedSession : null }
+}
 
 function randomCode(prefix = 'FS') {
   const bytes = new Uint8Array(9)
@@ -91,7 +109,7 @@ export function loadDemoData() {
     }
     const parsed = JSON.parse(raw)
     if (parsed.version !== DEMO_DATA_VERSION || !Array.isArray(parsed.accounts) || !Array.isArray(parsed.events)) throw new Error('Invalid demo data')
-    return parsed
+    return restoreSession(parsed)
   } catch {
     const seed = makeSeed()
     try { localStorage.setItem(DEMO_STORAGE_KEY, JSON.stringify(seed)) } catch {}
@@ -100,9 +118,27 @@ export function loadDemoData() {
 }
 
 export async function saveDemoData(data) {
+  const session = data.session?.accountId
+    ? { accountId: data.session.accountId, keep: Boolean(data.session.keep) }
+    : null
+  const previousTabSession = (() => {
+    try { return sessionStorage.getItem(TAB_SESSION_KEY) } catch { return null }
+  })()
   try {
-    localStorage.setItem(DEMO_STORAGE_KEY, JSON.stringify(data))
+    if (session?.keep) sessionStorage.removeItem(TAB_SESSION_KEY)
+    else if (session) sessionStorage.setItem(TAB_SESSION_KEY, JSON.stringify(session))
+    else sessionStorage.removeItem(TAB_SESSION_KEY)
   } catch {
+    throw new Error('Sign-in session could not be saved')
+  }
+  try {
+    const persistedData = { ...data, session: session?.keep ? session : null }
+    localStorage.setItem(DEMO_STORAGE_KEY, JSON.stringify(persistedData))
+  } catch {
+    try {
+      if (previousTabSession === null) sessionStorage.removeItem(TAB_SESSION_KEY)
+      else sessionStorage.setItem(TAB_SESSION_KEY, previousTabSession)
+    } catch {}
     throw new Error('Demo data could not be saved')
   }
   window.dispatchEvent(new CustomEvent('fairseat-data', { detail: data }))
@@ -112,6 +148,7 @@ export async function saveDemoData(data) {
 export function resetDemoData() {
   const seed = makeSeed()
   try { localStorage.setItem(DEMO_STORAGE_KEY, JSON.stringify(seed)) } catch {}
+  try { sessionStorage.removeItem(TAB_SESSION_KEY) } catch {}
   window.dispatchEvent(new CustomEvent('fairseat-data', { detail: seed }))
   return seed
 }

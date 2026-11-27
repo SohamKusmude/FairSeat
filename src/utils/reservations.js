@@ -8,6 +8,7 @@ import {
   resaleBonusRefundPaise,
 } from './rules'
 import { sortSeatLabels } from './seatMap'
+import { isEventBookable } from './eventEditor'
 
 const INACTIVE_HOLD_STATUSES = new Set(['expired', 'released', 'paid'])
 const ACTIVE_WAITLIST_STATUSES = new Set(['waiting', 'offered', 'accepted'])
@@ -101,7 +102,7 @@ export function createSeatHold(data, { id, eventId, accountId, seats, now = Date
   }
 
   const event = data.events.find((item) => item.id === eventId)
-  if (!event || event.status !== 'published') throw new Error('This event is not available')
+  if (!isEventBookable(event, now)) throw new Error('This event is not available for booking')
   const orderedSeats = sortSeatLabels(seats)
   if (new Set(orderedSeats).size !== orderedSeats.length) throw new Error('A seat was selected more than once')
 
@@ -138,6 +139,7 @@ export function acceptWaitlistOffer(data, { entryId, holdId, accountId, now = Da
     throw new Error('This waitlist offer has expired')
   }
   const event = data.events.find((item) => item.id === entry.eventId)
+  if (!isEventBookable(event, now)) throw new Error('This event is not available for booking')
   if (!event || !entry.seat || event.seats?.[entry.seat[0]]?.[Number(entry.seat.slice(1))] !== 'offered') {
     throw new Error('This waitlist seat is no longer available')
   }
@@ -300,7 +302,7 @@ export function completeHold(data, {
     throw new Error('Ticket details do not match the held seats')
   }
   const event = data.events.find((item) => item.id === hold.eventId)
-  if (!event || event.status !== 'published') throw new Error('This event is no longer available')
+  if (!isEventBookable(event, now)) throw new Error('This event is no longer available for booking')
   for (const seat of hold.seats) {
     const parts = seatParts(seat)
     if (!parts || event.seats?.[parts.row]?.[parts.number] !== 'held') {

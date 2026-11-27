@@ -1,11 +1,11 @@
 import { Component, useCallback, useEffect, useRef, useState } from 'react'
 import { BrowserRouter, Link, Navigate, Route, Routes, useLocation, useNavigate, useParams, useSearchParams } from 'react-router-dom'
-import { ArrowLeft, CalendarDays, Check, ChevronRight, Clock3, MapPin, Moon, Search, Settings as SettingsIcon, Share2, Sun, Ticket, UserRound, X } from 'lucide-react'
+import { ArrowLeft, CalendarDays, Check, ChevronRight, Clock3, Eye, EyeOff, MapPin, Moon, Search, Settings as SettingsIcon, Share2, Sun, Ticket, X } from 'lucide-react'
 import QRCode from 'qrcode'
 import QrScanner from 'qr-scanner'
 import bcrypt from 'bcryptjs'
 import './App.css'
-import { DEMO_STORAGE_KEY, loadDemoData, resetDemoData, saveDemoData } from './services/demoStore'
+import { DEMO_STORAGE_KEY as DATA_KEY, loadDemoData, resetDemoData, saveDemoData } from './services/demoStore'
 import { feePaise, finalPricePaise, formatPaise } from './utils/money'
 import { canCancel, cancelRefundPaise, holdExpiry, canChooseSeatCount } from './utils/rules'
 import { createSeatLayout, getSeatRows, isEventSoldOut, sortSeatLabels } from './utils/seatMap'
@@ -25,11 +25,14 @@ import {
   releaseHold,
 } from './utils/reservations'
 import { cancelOrganiserEvent, checkInTicket } from './utils/organiserEvents'
+import { getAccountDeletionBlockers, nextFailedAttemptState } from './utils/accountRules'
+import { getTicketGroups, isBookingOwner, restoreAvailableSeats, shouldShowTicketQr } from './utils/ticketViews'
 import {
   getEventStartsAt,
   getIndiaDateTimeInputs,
   hasMaterialShowChange,
   hasEventChanges,
+  isEventBookable,
   isCustomerVisibleEvent,
   publishEvent,
   upsertEvent,
@@ -64,7 +67,7 @@ function useData() {
       setData(next)
     }
     const custom = (event) => setCurrentData(event.detail || loadDemoData())
-    const storage = (event) => { if (event.key === DEMO_STORAGE_KEY) setCurrentData(loadDemoData()) }
+    const storage = (event) => { if (event.key === DATA_KEY) setCurrentData(loadDemoData()) }
     window.addEventListener('fairseat-data', custom)
     window.addEventListener('storage', storage)
     return () => { window.removeEventListener('fairseat-data', custom); window.removeEventListener('storage', storage) }
@@ -87,15 +90,23 @@ function useData() {
 }
 function useTheme() {
   const [choice, setChoice] = useState(() => { try { return localStorage.getItem('theme') || 'system' } catch { return 'system' } })
+  const [systemDark, setSystemDark] = useState(() => matchMedia('(prefers-color-scheme: dark)').matches)
+  const appliedTheme = choice === 'system' ? (systemDark ? 'dark' : 'light') : choice
+
   useEffect(() => {
-    let applied = choice
+    const preference = matchMedia('(prefers-color-scheme: dark)')
+    const updateSystemTheme = (event) => setSystemDark(event.matches)
+    preference.addEventListener('change', updateSystemTheme)
+    return () => preference.removeEventListener('change', updateSystemTheme)
+  }, [])
+
+  useEffect(() => {
     if (choice === 'system') {
-      applied = matchMedia('(prefers-color-scheme: dark)').matches ? 'dark' : 'light'
       try { localStorage.removeItem('theme') } catch {}
     } else { try { localStorage.setItem('theme', choice) } catch {} }
-    document.documentElement.dataset.theme = applied
-  }, [choice])
-  return [choice, setChoice]
+    document.documentElement.dataset.theme = appliedTheme
+  }, [choice, appliedTheme])
+  return [choice, setChoice, appliedTheme]
 }
 
 class RouteErrorBoundary extends Component {
@@ -119,7 +130,7 @@ class RouteErrorBoundary extends Component {
 
 function Shell() {
   const [data, update, processExpirations] = useData()
-  const [choice, setChoice] = useTheme()
+  const [choice, setChoice, appliedTheme] = useTheme()
   const [menu, setMenu] = useState(false)
   const [reservationError, setReservationError] = useState('')
   const menuRef = useRef(null)
@@ -159,7 +170,7 @@ function Shell() {
     document.addEventListener('keydown', escape)
     return () => { document.removeEventListener('pointerdown', outside); document.removeEventListener('keydown', escape) }
   }, [])
-  const toggleTheme = () => setChoice(document.documentElement.dataset.theme === 'dark' ? 'light' : 'dark')
+  const toggleTheme = () => setChoice(appliedTheme === 'dark' ? 'light' : 'dark')
   return (
     <div className="app-shell">
       <header className="shared-header">
@@ -168,7 +179,7 @@ function Shell() {
           <img className="logo-dark" src="/logo-dark.svg" alt="FairSeat" onError={(event) => { event.currentTarget.style.display = 'none' }} />
         </Link>
         <nav className="desktop-nav"><Link to="/">Events</Link><Link to="/tickets">My tickets</Link><Link to="/settings">Settings</Link>{account?.role === 'organiser' && <Link to="/organiser">Organiser</Link>}</nav>
-        <button className="icon-button" onClick={toggleTheme} aria-label={document.documentElement.dataset.theme === 'dark' ? 'Switch to light mode' : 'Switch to dark mode'}>{document.documentElement.dataset.theme === 'dark' ? <Sun size={19} /> : <Moon size={19} />}</button>
+        <button className="icon-button" onClick={toggleTheme} aria-label={appliedTheme === 'dark' ? 'Switch to light mode' : 'Switch to dark mode'}>{appliedTheme === 'dark' ? <Sun size={19} /> : <Moon size={19} />}</button>
         {account ? <div className="account-menu" ref={menuRef}><button className="avatar" onClick={() => setMenu((value) => !value)} aria-expanded={menu} aria-label="Open account menu">{account.name.split(' ').map((part) => part[0]).join('').slice(0, 2).toUpperCase()}</button>{menu && <div className="account-popover"><strong>{account.name}</strong><Link to="/tickets">My tickets</Link><Link to="/settings">Settings</Link>{account.role === 'organiser' && <Link to="/organiser">Organiser</Link>}<button onClick={async () => { await update((draft) => { draft.session = null; return draft }); navigate('/') }}>Sign out</button></div>}</div> : <Link className="signin-link" to="/signin">Sign in</Link>}
       </header>
       {account && activeHold && (
@@ -192,7 +203,7 @@ function Shell() {
             <Route path="/" element={<Home data={data} update={update} />} />
             <Route path="/events/:id" element={<SeatMap data={data} update={update} account={account} />} />
             <Route path="/checkout/:holdId" element={<Checkout data={data} update={update} account={account} />} />
-            <Route path="/booking/:id" element={<Booking data={data} />} />
+            <Route path="/booking/:id" element={<Booking data={data} account={account} />} />
             <Route path="/tickets" element={<Tickets data={data} update={update} account={account} />} />
             <Route path="/tickets/:id" element={<TicketDetail data={data} update={update} account={account} />} />
             <Route path="/settings" element={<Settings data={data} update={update} account={account} choice={choice} setChoice={setChoice} />} />
@@ -246,10 +257,24 @@ function Home({ data, update }) {
 function SeatMap({data,update,account}) {
   const {id}=useParams(); const navigate=useNavigate(); const location=useLocation()
   const event=[...data.events,data.pastEvent].find((e)=>e.id===id)
-  const [selected,setSelected]=useState(()=>data.pendingSelection?.eventId===id?sortSeatLabels(data.pendingSelection.seats):[]); const [error,setError]=useState(''); const [share,setShare]=useState('')
+  const pendingSelection=data.pendingSelection?.eventId===id?data.pendingSelection:null
+  const restoredSeats=restoreAvailableSeats(event,pendingSelection)
+  const [selected,setSelected]=useState(()=>restoredSeats)
+  const [error,setError]=useState(()=>pendingSelection&&restoredSeats.length<pendingSelection.seats.length?'Some selected seats are no longer available. Please choose again.':'')
+  const [share,setShare]=useState('')
   const seatScrollRef=useRef(null)
   const seatMapRef=useRef(null)
   const [seatMapOverflow,setSeatMapOverflow]=useState(false)
+  useEffect(()=>{
+    if(!pendingSelection||!account)return
+    void update((draft)=>{
+      if(draft.pendingSelection?.eventId===id)draft.pendingSelection=undefined
+      return draft
+    }).catch((clearError)=>{
+      const detail=clearError instanceof Error?clearError.message:'Unknown error'
+      setError(`Saved seat selection could not be cleared: ${detail}`)
+    })
+  },[pendingSelection,id,account,update])
   useEffect(()=>{
     const viewport=seatScrollRef.current
     if(!viewport)return undefined
@@ -265,6 +290,11 @@ function SeatMap({data,update,account}) {
     }
   },[event?.id,event?.seats])
   if(!isCustomerVisibleEvent(event))return <NotFound/>
+  if(!isEventBookable(event))return <div className="page empty-state">
+    <h1>Booking is closed</h1>
+    <p>This event is no longer available for booking.</p>
+    <Link className="primary-button" to="/">Browse events</Link>
+  </div>
   const soldOut=isEventSoldOut(event)
   const toggle=(row,number)=>{
     const label=`${row}${number}`; const state=event.seats[row][number]
@@ -381,7 +411,11 @@ function Checkout({data,update,account}) {
     }
   }
   const pay=async(success)=>{
-    if(busy||!success)return
+    if(busy)return
+    if(!success){
+      setPaymentError('Payment failed. Your seats are still held. Try again.')
+      return
+    }
     if(Date.now()>=expiresAt){
       navigate(`/events/${event.id}`,{replace:true,state:{eventNotice:'Your hold expired'}})
       return
@@ -439,23 +473,159 @@ function Checkout({data,update,account}) {
     return src?<img src={src} alt={`QR code ${value}`}/>:null
   }
   function TicketStub({ticket,event,compact=false}) {
-    return <article className={`ticket-stub ${compact?'compact':''}`}><div><span className="status-pill">{ticket.status}</span><h2>{event.title}</h2><p>{dateLabel(event.startsAt)}</p><p>{event.venue}, {event.city}</p><div className="ticket-seat"><strong>Seat {ticket.seat}</strong></div></div><div className="tear-line vertical"/><div className="ticket-qr"><QR value={ticket.code} compact={compact}/><span>{ticket.code}</span>{!compact&&<Link to={`/tickets/${ticket.id}`}>View ticket</Link>}</div></article>
+    const showQr=shouldShowTicketQr(ticket)
+    return <article className={`ticket-stub ${compact?'compact':''} ${showQr?'':'ticket-stub-qr-hidden'}`}>
+      <div>
+        <span className="status-pill">{ticket.status}</span>
+        <h2>{event.title}</h2>
+        <p>{dateLabel(event.startsAt)}</p>
+        <p>{event.venue}, {event.city}</p>
+        <div className="ticket-seat"><strong>Seat {ticket.seat}</strong></div>
+      </div>
+      {showQr&&<>
+        <div className="tear-line vertical"/>
+        <div className="ticket-qr">
+          <QR value={ticket.code} compact={compact}/>
+          <span>{ticket.code}</span>
+          {!compact&&<Link to={`/tickets/${ticket.id}`}>View ticket</Link>}
+        </div>
+      </>}
+    </article>
   }
-  function Booking({data}) {
-    const {id}=useParams(); const booking=data.bookings[id]; if(!booking)return <Navigate to="/tickets" replace/>
-    const event=data.events.find((e)=>e.id===booking.eventId); const tickets=data.tickets.filter((t)=>t.bookingId===id)
+  function Booking({data,account}) {
+    const {id}=useParams()
+    const booking=data.bookings[id]
+    if(!isBookingOwner(booking,account))return <Navigate to="/tickets" replace/>
+    const event=data.events.find((item)=>item.id===booking.eventId)||data.pastEvent
+    const tickets=data.tickets.filter((ticket)=>ticket.bookingId===id)
     return <div className="page success-page"><div className="success-icon"><Check size={34}/></div><p className="eyebrow">Booking confirmed</p><h1>You’re going to {event.title}</h1>{tickets.map((ticket)=><TicketStub key={ticket.id} ticket={ticket} event={event} compact/>)}<Link className="primary-button" to="/tickets">View tickets</Link></div>
   }
 
   function Auth({data,update,mode}) {
-    const register=mode==='register'; const navigate=useNavigate(); const location=useLocation()
-    const [name,setName]=useState('');const [email,setEmail]=useState('');const [phone,setPhone]=useState('');const [password,setPassword]=useState('');const [confirm,setConfirm]=useState('');const [show,setShow]=useState(false);const [keep,setKeep]=useState(false);const [terms,setTerms]=useState(false);const [caps,setCaps]=useState(false);const [errors,setErrors]=useState({});const [busy,setBusy]=useState(false)
-    const submit=async(e)=>{e.preventDefault();if(busy)return;const next={};if(!email)next.email='Enter your email';if(password.length<8)next.password='Use at least 8 characters';if(register){if(!name.trim())next.name='Enter your name';if(phone&&!/^\d{10}$/.test(phone))next.phone='Enter 10 digits';if(password!==confirm)next.confirm='Passwords do not match';if(!terms)next.terms='Accept the terms'}setErrors(next);if(Object.keys(next).length)return;setBusy(true)
-      if(register){if(data.accounts.some((a)=>a.email===email.toLowerCase())){setErrors({email:'An account with this email already exists'});setBusy(false);return}await update((draft)=>{const id=code('USR');draft.accounts.push({id,name:name.trim(),email:email.toLowerCase(),phone,role:'customer',passwordHash:bcrypt.hashSync(password,10),reminders:true});draft.session={accountId:id,keep};draft.pendingSelection=undefined;return draft})}
-      else{const failed=data.failedAttempts?.[email.toLowerCase()]||{count:0,until:0};if(failed.until>Date.now()){setErrors({password:'Wait 1 minute before trying again'});setBusy(false);return}const account=data.accounts.find((a)=>a.email===email.toLowerCase());if(!account||!bcrypt.compareSync(password,account.passwordHash)){await update((draft)=>{draft.failedAttempts=draft.failedAttempts||{};const next=(draft.failedAttempts[email.toLowerCase()]?.count||0)+1;draft.failedAttempts[email.toLowerCase()]={count:next,until:next>=5?Date.now()+60000:0};return draft});setErrors({password:'Email or password is incorrect'});setBusy(false);return}await update((draft)=>{draft.session={accountId:account.id,keep};draft.failedAttempts=draft.failedAttempts||{};draft.failedAttempts[email.toLowerCase()]={count:0,until:0};draft.pendingSelection=undefined;return draft})}
-      setBusy(false);navigate(location.state?.from||'/',{replace:true})
+    const register=mode==='register'
+    const navigate=useNavigate()
+    const location=useLocation()
+    const [name,setName]=useState('')
+    const [email,setEmail]=useState('')
+    const [phone,setPhone]=useState('')
+    const [password,setPassword]=useState('')
+    const [confirm,setConfirm]=useState('')
+    const [show,setShow]=useState(false)
+    const [keep,setKeep]=useState(false)
+    const [terms,setTerms]=useState(false)
+    const [caps,setCaps]=useState(false)
+    const [errors,setErrors]=useState({})
+    const [busy,setBusy]=useState(false)
+
+    const submit=async(event)=>{
+      event.preventDefault()
+      if(busy)return
+      const next={}
+      if(!email)next.email='Enter your email'
+      if(password.length<8)next.password='Use at least 8 characters'
+      if(register){
+        if(!name.trim())next.name='Enter your name'
+        if(phone&&!/^\d{10}$/.test(phone))next.phone='Enter 10 digits'
+        if(password!==confirm)next.confirm='Passwords do not match'
+        if(!terms)next.terms='Accept the terms'
+      }
+      setErrors(next)
+      if(Object.keys(next).length)return
+
+      setBusy(true)
+      try{
+        const normalizedEmail=email.toLowerCase()
+        if(register){
+          if(data.accounts.some((account)=>account.email===normalizedEmail)){
+            setErrors({email:'An account with this email already exists'})
+            return
+          }
+          await update((draft)=>{
+            const id=code('USR')
+            draft.accounts.push({
+              id,
+              name:name.trim(),
+              email:normalizedEmail,
+              phone,
+              role:'customer',
+              passwordHash:bcrypt.hashSync(password,10),
+              reminders:true,
+            })
+            draft.session={accountId:id,keep}
+            return draft
+          })
+        }else{
+          const failed=data.failedAttempts?.[normalizedEmail]||{count:0,until:0}
+          if(failed.until>Date.now()){
+            setErrors({password:'Wait 1 minute before trying again'})
+            return
+          }
+          const account=data.accounts.find((item)=>item.email===normalizedEmail)
+          if(!account||!bcrypt.compareSync(password,account.passwordHash)){
+            const now=Date.now()
+            await update((draft)=>{
+              draft.failedAttempts=draft.failedAttempts||{}
+              draft.failedAttempts[normalizedEmail]=nextFailedAttemptState(
+                draft.failedAttempts[normalizedEmail],
+                now,
+              )
+              return draft
+            })
+            setErrors({password:'Email or password is incorrect'})
+            return
+          }
+          await update((draft)=>{
+            draft.session={accountId:account.id,keep}
+            draft.failedAttempts=draft.failedAttempts||{}
+            draft.failedAttempts[normalizedEmail]={count:0,until:0}
+            return draft
+          })
+        }
+        navigate(location.state?.from||(data.pendingSelection?.eventId?`/events/${data.pendingSelection.eventId}`:'/'),{replace:true})
+      }catch(error){
+        const detail=error instanceof Error?error.message:'Unknown error'
+        setErrors({form:`Sign in could not be completed: ${detail}`})
+      }finally{
+        setBusy(false)
+      }
     }
-    return <div className="auth-page"><form className="auth-card" onSubmit={submit}><Link className="brand-link" to="/"><img className="logo-light" src="/logo.svg" alt="FairSeat" onError={(e)=>{e.currentTarget.style.display='none'}}/><img className="logo-dark" src="/logo-dark.svg" alt="FairSeat" onError={(e)=>{e.currentTarget.style.display='none'}}/></Link><h1>{register?'Create account':'Sign in'}</h1><p className="demo-warning">Demo mode: do not use a real password.</p>{register&&<label>Name<input value={name} onChange={(e)=>setName(e.target.value)} autoComplete="name"/><small className="field-error">{errors.name}</small></label>}<label>Email<input type="email" value={email} onChange={(e)=>setEmail(e.target.value)} autoComplete="email"/><small className="field-error">{errors.email}</small></label>{register&&<label>Phone (optional)<input inputMode="numeric" value={phone} onChange={(e)=>setPhone(e.target.value)} autoComplete="tel"/><small className="field-error">{errors.phone}</small></label>}<label>Password<div className="password-input"><input type={show?'text':'password'} value={password} onChange={(e)=>setPassword(e.target.value)} onKeyUp={(e)=>setCaps(e.getModifierState?.('CapsLock')||false)} autoComplete={register?'new-password':'current-password'}/><button type="button" onClick={()=>setShow((v)=>!v)} aria-label={show?'Hide password':'Show password'}>{show?<X size={18}/>:<UserRound size={18}/>}</button></div>{caps&&<small className="field-warning">Caps Lock is on</small>}<small className="field-error">{errors.password}</small></label>{register&&<><label>Confirm password<div className="password-input"><input type={show?'text':'password'} value={confirm} onChange={(e)=>setConfirm(e.target.value)} autoComplete="new-password"/></div><small className="field-error">{errors.confirm}</small></label><label className="check-label"><input type="checkbox" checked={terms} onChange={(e)=>setTerms(e.target.checked)}/><span>I accept the terms</span></label><small className="field-error">{errors.terms}</small></>}{!register&&<div className="auth-options"><label className="check-label"><input type="checkbox" checked={keep} onChange={(e)=>setKeep(e.target.checked)}/><span>Keep me signed in</span></label><Link to="/forgot-password">Forgot password</Link></div>}<button className="primary-button" type="submit" disabled={busy}>{busy?'Please wait…':register?'Create account':'Sign in'}</button><Link className="text-link" to={register?'/signin':'/register'}>{register?'Already have an account? Sign in':'Create account'}</Link>{!register&&<div className="demo-accounts"><strong>Demo accounts</strong><p>demo@fairseat.test / Demo@1234</p><p>demo2@fairseat.test / Demo@1234</p><p>organiser@fairseat.test / Org@12345</p></div>}</form></div>
+
+    return <div className="auth-page"><form className="auth-card" onSubmit={submit}>
+      <Link className="brand-link" to="/">
+        <img className="logo-light" src="/logo.svg" alt="FairSeat" onError={(event)=>{event.currentTarget.style.display='none'}}/>
+        <img className="logo-dark" src="/logo-dark.svg" alt="FairSeat" onError={(event)=>{event.currentTarget.style.display='none'}}/>
+      </Link>
+      <h1>{register?'Create account':'Sign in'}</h1>
+      <p className="demo-warning">Demo mode: do not use a real password.</p>
+      {location.state?.authNotice&&<div className="success-note" role="status">{location.state.authNotice}</div>}
+      {errors.form&&<div className="error-banner" role="alert">{errors.form}</div>}
+      {register&&<label>Name<input value={name} onChange={(event)=>setName(event.target.value)} autoComplete="name"/><small className="field-error">{errors.name}</small></label>}
+      <label>Email<input type="email" value={email} onChange={(event)=>setEmail(event.target.value)} autoComplete="email"/><small className="field-error">{errors.email}</small></label>
+      {register&&<label>Phone (optional)<input inputMode="numeric" value={phone} onChange={(event)=>setPhone(event.target.value)} autoComplete="tel"/><small className="field-error">{errors.phone}</small></label>}
+      <label>Password
+        <div className="password-input">
+          <input type={show?'text':'password'} value={password} onChange={(event)=>setPassword(event.target.value)} onKeyUp={(event)=>setCaps(event.getModifierState?.('CapsLock')||false)} autoComplete={register?'new-password':'current-password'}/>
+          <button type="button" onClick={()=>setShow((value)=>!value)} aria-label={show?'Hide password':'Show password'}>{show?<EyeOff size={18}/>:<Eye size={18}/>}</button>
+        </div>
+        {caps&&<small className="field-warning">Caps Lock is on</small>}
+        <small className="field-error">{errors.password}</small>
+      </label>
+      {register&&<>
+        <label>Confirm password<input type={show?'text':'password'} value={confirm} onChange={(event)=>setConfirm(event.target.value)} autoComplete="new-password"/><small className="field-error">{errors.confirm}</small></label>
+        <label className="check-label">
+          <input type="checkbox" checked={terms} onChange={(event)=>setTerms(event.target.checked)}/>
+          <span>I accept the <Link to="/terms">Terms</Link> and <Link to="/privacy">Privacy Policy</Link>.</span>
+        </label>
+        <small className="field-error">{errors.terms}</small>
+      </>}
+      {!register&&<div className="auth-options">
+        <label className="check-label"><input type="checkbox" checked={keep} onChange={(event)=>setKeep(event.target.checked)}/><span>Keep me signed in</span></label>
+        <Link to="/forgot-password">Forgot password</Link>
+      </div>}
+      <button className="primary-button" type="submit" disabled={busy}>{busy?'Please wait…':register?'Create account':'Sign in'}</button>
+      <Link className="text-link" to={register?'/signin':'/register'}>{register?'Already have an account? Sign in':'Create account'}</Link>
+      {!register&&<div className="demo-accounts"><strong>Demo accounts</strong><p>demo@fairseat.test / Demo@1234</p><p>demo2@fairseat.test / Demo@1234</p><p>organiser@fairseat.test / Org@12345</p></div>}
+    </form></div>
   }
 
   function Forgot({data,update}) {
@@ -466,7 +636,7 @@ function Checkout({data,update,account}) {
   function Reset({data,update}) {
     const navigate=useNavigate(); const codeParam=new URLSearchParams(useLocation().search).get('code'); const reset=codeParam?data.resetLinks[codeParam]:null
     const [password,setPassword]=useState('');const [confirm,setConfirm]=useState('');const [message,setMessage]=useState('')
-    const submit=async(e)=>{e.preventDefault();if(!reset||reset.used||reset.expiresAt<Date.now()){setMessage(reset?.used?'This reset link has already been used.':'This reset link has expired.');return}if(password.length<8||password!==confirm){setMessage('Use 8 characters and match both passwords.');return}await update((draft)=>{const account=draft.accounts.find((a)=>a.email===reset.email);if(account)account.passwordHash=bcrypt.hashSync(password,10);draft.session=null;draft.resetLinks[codeParam].used=true;return draft});navigate('/signin')}
+    const submit=async(e)=>{e.preventDefault();if(!reset||reset.used||reset.expiresAt<Date.now()){setMessage(reset?.used?'This reset link has already been used.':'This reset link has expired.');return}if(password.length<8||password!==confirm){setMessage('Use 8 characters and match both passwords.');return}await update((draft)=>{const account=draft.accounts.find((a)=>a.email===reset.email);if(account)account.passwordHash=bcrypt.hashSync(password,10);draft.session=null;draft.resetLinks[codeParam].used=true;return draft});navigate('/signin',{replace:true,state:{authNotice:'Password changed. Sign in.'}})}
     return <div className="auth-page"><form className="auth-card" onSubmit={submit}><h1>Reset password</h1>{message&&<div className="error-banner">{message}</div>}<label>New password<input type="password" value={password} onChange={(e)=>setPassword(e.target.value)} autoComplete="new-password"/></label><label>Confirm password<input type="password" value={confirm} onChange={(e)=>setConfirm(e.target.value)} autoComplete="new-password"/></label><button className="primary-button">Save new password</button></form></div>
   }
 
@@ -476,7 +646,8 @@ function Checkout({data,update,account}) {
     const [waitlistError,setWaitlistError]=useState('')
     useEffect(()=>{const timer=setInterval(()=>setNow(Date.now()),1000);return()=>clearInterval(timer)},[])
     if(!account)return <div className="page empty-state"><Ticket size={32}/><h1>Sign in to see tickets</h1><button className="primary-button" onClick={()=>navigate('/signin')}>Sign in</button></div>
-    const owned=data.tickets.filter((t)=>t.accountId===account.id); const upcoming=owned.filter((t)=>{const e=t.eventId==='past-monsoon'?data.pastEvent:data.events.find((item)=>item.id===t.eventId);return t.status!=='past'&&e&&new Date(e.startsAt).getTime()>=now});const past=owned.filter((t)=>t.status==='past'||t.status==='used'||t.status==='cancelled')
+    const owned=data.tickets.filter((ticket)=>ticket.accountId===account.id)
+    const {upcoming,past}=getTicketGroups(owned,data.events,data.pastEvent,now)
     const activeHold=getActiveHold(data,account.id)
     const waitlist=Object.values(data.waitlists).filter((entry)=>entry.accountId===account.id)
     return (
@@ -640,17 +811,192 @@ function Checkout({data,update,account}) {
   }
 
   function Settings({data,update,account,choice,setChoice}) {
-    const [dialog,setDialog]=useState('');const [message,setMessage]=useState('');const [name,setName]=useState(account?.name||'');const [phone,setPhone]=useState(account?.phone||'');const [password,setPassword]=useState('');const [newPassword,setNewPassword]=useState('');const [confirm,setConfirm]=useState('')
-    const save=async(updater,text)=>{await update(updater);setMessage(text);setDialog('')}
-    const upcoming=account&&data.tickets.some((t)=>t.accountId===account.id&&t.status==='valid')
-    const organised=account?.role==='organiser'&&data.events.some((e)=>e.organiserId===account.id&&new Date(e.startsAt)>new Date())
-    const unfinished=account&&Object.values(data.refunds).some((r)=>r.status!=='done')
-    return <div className="page settings-page"><h1>Settings</h1>{message&&<div className="success-note" role="status">{message}</div>}<section className="settings-card"><h2>Appearance</h2><div className="theme-options">{[['light','Light'],['dark','Dark'],['system','Same as phone']].map(([value,label])=><button key={value} className={choice===value?'selected':''} aria-pressed={choice===value} onClick={()=>{setChoice(value);setMessage(`${label} theme selected`)}}>{label}</button>)}</div></section>{account?<><section className="settings-card"><h2>Profile</h2><button className="settings-row" onClick={()=>setDialog('profile')}><span><strong>Name</strong><small>{account.name}</small></span><ChevronRight size={18}/></button><button className="settings-row" onClick={()=>setDialog('profile')}><span><strong>Phone</strong><small>{account.phone||'Not set'}</small></span><ChevronRight size={18}/></button></section><section className="settings-card"><h2>Security</h2><button className="settings-row" onClick={()=>setDialog('password')}><span><strong>Change password</strong></span><ChevronRight size={18}/></button><button className="settings-row" onClick={()=>setDialog('logout')}><span><strong>Sign out of all devices</strong></span><ChevronRight size={18}/></button></section><section className="settings-card"><h2>Notifications</h2><label className="toggle-row"><span><strong>Optional event reminders</strong><small>Booking, offer, refund and show-change messages stay on.</small></span><input type="checkbox" checked={account.reminders} onChange={(e)=>update((draft)=>{draft.accounts.find((a)=>a.id===account.id).reminders=e.target.checked;return draft})}/></label><p className="demo-warning">In demo mode, nothing is really sent.</p></section><section className="settings-card"><h2>Account</h2><button className="settings-row" onClick={()=>setDialog('delete')}><span><strong>Delete account</strong></span><ChevronRight size={18}/></button></section><button className="danger-button" onClick={()=>setDialog('signout')}>Sign out</button></>:<section className="settings-card"><h2>Account</h2><Link className="settings-row" to="/signin"><span><strong>Sign in</strong></span><ChevronRight size={18}/></Link></section>}<section className="settings-card"><h2>Help</h2><Link className="settings-row" to="/help"><span><strong>Support and policies</strong></span><ChevronRight size={18}/></Link></section>{dialog&&<div className="dialog-backdrop" onPointerDown={(e)=>{if(e.target===e.currentTarget)setDialog('')}}><div className="dialog" role="dialog" aria-modal="true" aria-label={dialog}>{dialog==='profile'&&<><h2>Edit profile</h2><label>Name<input value={name} onChange={(e)=>setName(e.target.value)}/></label><label>Phone<input value={phone} onChange={(e)=>setPhone(e.target.value)} inputMode="numeric"/></label>{phone&&!/^\d{10}$/.test(phone)&&<small className="field-error">Enter 10 digits</small>}<button className="primary-button" disabled={!name.trim()||(phone&&!/^\d{10}$/.test(phone))} onClick={()=>save((draft)=>{const a=draft.accounts.find((item)=>item.id===account.id);a.name=name.trim();a.phone=phone;return draft},'Profile saved')}>Save</button></>}{dialog==='password'&&<><h2>Change password</h2><label>Current password<input type="password" value={password} onChange={(e)=>setPassword(e.target.value)} autoComplete="current-password"/></label><label>New password<input type="password" value={newPassword} onChange={(e)=>setNewPassword(e.target.value)} autoComplete="new-password"/></label><label>Confirm password<input type="password" value={confirm} onChange={(e)=>setConfirm(e.target.value)} autoComplete="new-password"/></label><button className="primary-button" disabled={!bcrypt.compareSync(password,account.passwordHash)||newPassword.length<8||newPassword!==confirm} onClick={()=>save((draft)=>{draft.accounts.find((a)=>a.id===account.id).passwordHash=bcrypt.hashSync(newPassword,10);return draft},'Password changed')}>Save password</button></>}{dialog==='logout'&&<><h2>Sign out all devices?</h2><button className="primary-button" onClick={()=>save((draft)=>{draft.session=null;return draft},'Signed out on all devices')}>Sign out all devices</button></>}{dialog==='signout'&&<><h2>Sign out?</h2><button className="primary-button" onClick={()=>save((draft)=>{draft.session=null;return draft},'Signed out')}>Sign out</button></>}{dialog==='delete'&&<><h2>Delete account</h2>{upcoming||organised||unfinished?<p className="error-banner">{upcoming?'You have upcoming tickets. ':''}{organised?'You have upcoming organised events. ':''}{unfinished?'There are unfinished refunds.':''}</p>:<><label>Password<input type="password" value={password} onChange={(e)=>setPassword(e.target.value)}/></label><button className="danger-button" disabled={!bcrypt.compareSync(password,account.passwordHash)} onClick={()=>save((draft)=>{draft.accounts=draft.accounts.filter((a)=>a.id!==account.id);draft.session=null;return draft},'Account deleted')}>Confirm delete</button></>}</>}<button className="text-button" onClick={()=>setDialog('')}>Close</button></div></div>}</div>
+    const [dialog,setDialog]=useState('')
+    const [message,setMessage]=useState('')
+    const [saveError,setSaveError]=useState('')
+    const [name,setName]=useState(account?.name||'')
+    const [phone,setPhone]=useState(account?.phone||'')
+    const [password,setPassword]=useState('')
+    const [newPassword,setNewPassword]=useState('')
+    const [confirm,setConfirm]=useState('')
+    const [passwordError,setPasswordError]=useState('')
+    const [deleteError,setDeleteError]=useState('')
+    const deletionBlockers=getAccountDeletionBlockers(data,account)
+
+    const clearPasswordFields=()=>{
+      setPassword('')
+      setNewPassword('')
+      setConfirm('')
+      setPasswordError('')
+      setDeleteError('')
+    }
+    const closeDialog=()=>{
+      setDialog('')
+      clearPasswordFields()
+    }
+    const openDialog=(nextDialog)=>{
+      clearPasswordFields()
+      setSaveError('')
+      setDialog(nextDialog)
+    }
+    const save=async(updater,text)=>{
+      setSaveError('')
+      try{
+        await update(updater)
+        setMessage(text)
+        closeDialog()
+      }catch(error){
+        const detail=error instanceof Error?error.message:'Unknown error'
+        setSaveError(`Changes could not be saved: ${detail}`)
+      }
+    }
+    const savePassword=async()=>{
+      if(!bcrypt.compareSync(password,account.passwordHash)){
+        setPasswordError('Current password is wrong')
+        return
+      }
+      if(newPassword.length<8||newPassword!==confirm){
+        setPasswordError('Use at least 8 characters and make both new passwords match.')
+        return
+      }
+      await save((draft)=>{
+        draft.accounts.find((item)=>item.id===account.id).passwordHash=bcrypt.hashSync(newPassword,10)
+        return draft
+      },'Password changed')
+    }
+    const deleteAccount=async()=>{
+      if(!bcrypt.compareSync(password,account.passwordHash)){
+        setDeleteError('Current password is wrong')
+        return
+      }
+      await save((draft)=>{
+        draft.accounts=draft.accounts.filter((item)=>item.id!==account.id)
+        draft.session=null
+        return draft
+      },'Account deleted')
+    }
+
+    return <div className="page settings-page">
+      <h1>Settings</h1>
+      {message&&<div className="success-note" role="status">{message}</div>}
+      {saveError&&<div className="error-banner" role="alert">{saveError}</div>}
+      <section className="settings-card">
+        <h2>Appearance</h2>
+        <div className="theme-options">
+          {[['light','Light'],['dark','Dark'],['system','Same as phone']].map(([value,label])=>
+            <button key={value} className={choice===value?'selected':''} aria-pressed={choice===value} onClick={()=>{setChoice(value);setMessage(`${label} theme selected`)}}>{label}</button>)}
+        </div>
+      </section>
+      {account?<>
+        <section className="settings-card">
+          <h2>Profile</h2>
+          <button className="settings-row" onClick={()=>openDialog('profile')}><span><strong>Name</strong><small>{account.name}</small></span><ChevronRight size={18}/></button>
+          <button className="settings-row" onClick={()=>openDialog('profile')}><span><strong>Phone</strong><small>{account.phone||'Not set'}</small></span><ChevronRight size={18}/></button>
+        </section>
+        <section className="settings-card">
+          <h2>Security</h2>
+          <button className="settings-row" onClick={()=>openDialog('password')}><span><strong>Change password</strong></span><ChevronRight size={18}/></button>
+          <button className="settings-row" onClick={()=>openDialog('logout')}><span><strong>Sign out of all devices</strong></span><ChevronRight size={18}/></button>
+        </section>
+        <section className="settings-card">
+          <h2>Notifications</h2>
+          <label className="toggle-row">
+            <span><strong>Optional event reminders</strong><small>Booking, offer, refund and show-change messages stay on.</small></span>
+            <input type="checkbox" checked={account.reminders} onChange={(event)=>update((draft)=>{draft.accounts.find((item)=>item.id===account.id).reminders=event.target.checked;return draft})}/>
+          </label>
+          <p className="demo-warning">In demo mode, nothing is really sent.</p>
+        </section>
+        <section className="settings-card">
+          <h2>Account</h2>
+          <button className="settings-row" onClick={()=>openDialog('delete')}><span><strong>Delete account</strong></span><ChevronRight size={18}/></button>
+        </section>
+        <button className="danger-button" onClick={()=>openDialog('signout')}>Sign out</button>
+      </>:<section className="settings-card">
+        <h2>Account</h2>
+        <Link className="settings-row" to="/signin"><span><strong>Sign in</strong></span><ChevronRight size={18}/></Link>
+      </section>}
+      <section className="settings-card">
+        <h2>Help</h2>
+        <Link className="settings-row" to="/help"><span><strong>Support and policies</strong></span><ChevronRight size={18}/></Link>
+      </section>
+      {dialog&&<div className="dialog-backdrop" onPointerDown={(event)=>{if(event.target===event.currentTarget)closeDialog()}}>
+        <div className="dialog" role="dialog" aria-modal="true" aria-label={dialog}>
+          {dialog==='profile'&&<>
+            <h2>Edit profile</h2>
+            <label>Name<input value={name} onChange={(event)=>setName(event.target.value)}/></label>
+            <label>Phone<input value={phone} onChange={(event)=>setPhone(event.target.value)} inputMode="numeric"/></label>
+            {phone&&!/^\d{10}$/.test(phone)&&<small className="field-error">Enter 10 digits</small>}
+            <button className="primary-button" disabled={!name.trim()||(phone&&!/^\d{10}$/.test(phone))} onClick={()=>save((draft)=>{
+              const profile=draft.accounts.find((item)=>item.id===account.id)
+              profile.name=name.trim()
+              profile.phone=phone
+              return draft
+            },'Profile saved')}>Save</button>
+          </>}
+          {dialog==='password'&&<>
+            <h2>Change password</h2>
+            <label>Current password<input type="password" value={password} onChange={(event)=>{setPassword(event.target.value);setPasswordError('')}} autoComplete="current-password"/></label>
+            <label>New password<input type="password" value={newPassword} onChange={(event)=>{setNewPassword(event.target.value);setPasswordError('')}} autoComplete="new-password"/></label>
+            <label>Confirm password<input type="password" value={confirm} onChange={(event)=>{setConfirm(event.target.value);setPasswordError('')}} autoComplete="new-password"/></label>
+            {passwordError&&<small className="field-error" role="alert">{passwordError}</small>}
+            <button className="primary-button" disabled={newPassword.length<8||newPassword!==confirm} onClick={()=>void savePassword()}>Save password</button>
+          </>}
+          {dialog==='logout'&&<>
+            <h2>Sign out all devices?</h2>
+            <button className="primary-button" onClick={()=>void save((draft)=>{draft.session=null;return draft},'Signed out on all devices')}>Sign out all devices</button>
+          </>}
+          {dialog==='signout'&&<>
+            <h2>Sign out?</h2>
+            <button className="primary-button" onClick={()=>void save((draft)=>{draft.session=null;return draft},'Signed out')}>Sign out</button>
+          </>}
+          {dialog==='delete'&&<>
+            <h2>Delete account</h2>
+            {!deletionBlockers.canDelete
+              ?<p className="error-banner">{deletionBlockers.upcomingTickets?'You have upcoming tickets. ':''}{deletionBlockers.upcomingEvents?'You have upcoming organised events. ':''}{deletionBlockers.unfinishedRefunds?'You have unfinished refunds.':''}</p>
+              :<>
+                <label>Password<input type="password" value={password} onChange={(event)=>{setPassword(event.target.value);setDeleteError('')}} autoComplete="current-password"/></label>
+                {deleteError&&<small className="field-error" role="alert">{deleteError}</small>}
+                <button className="danger-button" disabled={!password} onClick={()=>void deleteAccount()}>Confirm delete</button>
+              </>}
+          </>}
+          <button className="text-button" onClick={closeDialog}>Close</button>
+        </div>
+      </div>}
+    </div>
   }
 
   function Policy({type,reset}) {
-    const navigate=useNavigate();const text={help:['Help','Support: [to be written]','Use reset demo data below.'],terms:['Terms','[to be written]'],privacy:['Privacy','[to be written]'],refund:['Refund rules','Cancel until 6 hours before the show for 50% of the ticket price. The fee is not returned.','Show changes or cancellations return ticket plus fee.']}[type]
-    return <div className="page policy-page"><button className="back-link" onClick={()=>navigate(-1)}><ArrowLeft size={18}/>Back</button><h1>{text[0]}</h1><section className="card">{text.slice(1).map((item)=><p key={item}>{item}</p>)}{type==='help'&&reset&&<button className="danger-button" onClick={()=>{reset();window.location.href='/'}}>Reset demo data</button>}</section></div>
+    const navigate=useNavigate()
+    const [confirmReset,setConfirmReset]=useState(false)
+    const content={
+      help:['Help','Demo text: This local prototype does not provide live customer support.','Use Reset demo data to restore the sample shows and accounts.'],
+      terms:['Terms','Demo text: FairSeat is a local prototype. Events, bookings and payments shown here are for demonstration only.'],
+      privacy:['Privacy','Demo text: Account and ticket details are saved in this browser and are not sent to a FairSeat server.'],
+      refund:['Refund rules','Cancel until 6 hours before the show for 50% of the ticket price. The fee is not returned.','Show changes or cancellations return ticket plus fee.'],
+    }[type]
+    const confirmResetData=()=>{
+      reset()
+      setConfirmReset(false)
+      navigate('/',{replace:true})
+    }
+
+    return <div className="page policy-page">
+      <button className="back-link" onClick={()=>navigate(-1)}><ArrowLeft size={18}/>Back</button>
+      <h1>{content[0]}</h1>
+      <section className="card">
+        {content.slice(1).map((item)=><p key={item}>{item}</p>)}
+        {type==='help'&&<p><Link to="/terms">Terms</Link> · <Link to="/privacy">Privacy</Link></p>}
+        {type==='help'&&reset&&<button className="danger-button" onClick={()=>setConfirmReset(true)}>Reset demo data</button>}
+      </section>
+      {confirmReset&&<div className="dialog-backdrop">
+        <section className="dialog" role="dialog" aria-modal="true" aria-labelledby="reset-demo-title">
+          <h2 id="reset-demo-title">Reset demo data?</h2>
+          <p>This replaces saved demo data with the original sample shows and accounts.</p>
+          <button className="danger-button" onClick={confirmResetData}>Confirm reset</button>
+          <button className="secondary-button" onClick={()=>setConfirmReset(false)}>Keep demo data</button>
+        </section>
+      </div>}
+    </div>
   }
   function OrganiserGuard({account,children}) {return account?.role==='organiser'?children:<Navigate to="/" replace/>}
   function Organiser({data,account,update}) {

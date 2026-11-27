@@ -95,3 +95,8 @@ export function validateEventForPublish(event, now = Date.now()) {
 export function isCustomerVisibleEvent(event) {
   return event?.status === 'published'
 }
+
+export function isEventBookable(event, now = Date.now()) {
+  const startsAt = event ? new Date(event.startsAt).getTime() : Number.NaN
+  return isCustomerVisibleEvent(event) && Number.isFinite(startsAt) && startsAt > now
+}

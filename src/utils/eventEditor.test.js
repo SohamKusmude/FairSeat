@@ -4,6 +4,7 @@ import {
   getIndiaDateTimeInputs,
   hasEventChanges,
   hasMaterialShowChange,
+  isEventBookable,
   isCustomerVisibleEvent,
   publishEvent,
   upsertEvent,
@@ -86,6 +87,14 @@ describe('organiser event editor helpers', () => {
     expect(isCustomerVisibleEvent({ status: 'draft' })).toBe(false)
     expect(isCustomerVisibleEvent({ status: 'cancelled' })).toBe(false)
     expect(isCustomerVisibleEvent(undefined)).toBe(false)
+  })
+
+  it('does not allow booking an event after it has started', () => {
+    const now = Date.parse('2026-11-27T12:00:00.000Z')
+    expect(isEventBookable({ status: 'published', startsAt: '2026-11-27T12:00:01.000Z' }, now)).toBe(true)
+    expect(isEventBookable({ status: 'published', startsAt: '2026-11-27T12:00:00.000Z' }, now)).toBe(false)
+    expect(isEventBookable({ status: 'published', startsAt: 'invalid' }, now)).toBe(false)
+    expect(isEventBookable({ status: 'draft', startsAt: '2026-12-20T13:00:00.000Z' }, now)).toBe(false)
   })
 
   it('flags only still-valid tickets when a material show detail changes', () => {

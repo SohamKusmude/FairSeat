@@ -90,6 +90,34 @@ describe('reservation state transitions', () => {
     })).toThrow('Choose between 1 and 6 seats')
   })
 
+  it('refuses a hold or payment once an event has started', () => {
+    const alreadyStarted = { ...event(), startsAt: new Date(NOW).toISOString() }
+    expect(() => createSeatHold(data({ events: [alreadyStarted] }), {
+      id: 'late-hold',
+      eventId: 'show',
+      accountId: 'customer',
+      seats: ['A1'],
+      now: NOW,
+    })).toThrow('not available for booking')
+
+    const startsSoon = { ...event(), startsAt: new Date(NOW + 60_000).toISOString() }
+    const active = createSeatHold(data({ events: [startsSoon] }), {
+      id: 'soon-hold',
+      eventId: 'show',
+      accountId: 'customer',
+      seats: ['A1'],
+      now: NOW,
+    })
+    expect(() => completeHold(active, {
+      holdId: 'soon-hold',
+      accountId: 'customer',
+      bookingId: 'late-booking',
+      tickets: [{ id: 'late-ticket', code: 'LATE' }],
+      resaleRefundId: 'late-refund',
+      now: NOW + 60_000,
+    })).toThrow('no longer available for booking')
+  })
+
   it('refuses payment for another account and for an expired hold', () => {
     const active = createSeatHold(data(), {
       id: 'hold',
