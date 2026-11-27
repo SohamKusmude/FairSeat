@@ -8,6 +8,7 @@ import './App.css'
 import { loadDemoData, resetDemoData, saveDemoData } from './services/demoStore'
 import { feePaise, finalPricePaise, formatPaise } from './utils/money'
 import { canCancel, cancelRefundPaise, holdExpiry, offerExpiry, canOffer, checkInOnce, canChooseSeatCount } from './utils/rules'
+import { getEventStartsAt, getIndiaDateTimeInputs, hasEventChanges, upsertEvent } from './utils/eventEditor'
 
 const DATA_KEY = 'fairseat.demo.v2'
 function code(prefix) {
@@ -23,6 +24,11 @@ function dateLabel(iso) {
   let time = new Intl.DateTimeFormat('en-IN', { hour: 'numeric', minute: '2-digit', hour12: true, timeZone: 'Asia/Kolkata' }).format(d)
   time = time.replace(/\s?am/i, ' AM').replace(/\s?pm/i, ' PM')
   return `${weekday}, ${day} ${month} · ${time}`
+}
+function eventMapUrl(existing, venue, city) {
+  if (existing&&existing.venue===venue&&existing.city===city) return existing.mapUrl
+  if (!venue.trim()) return existing?.mapUrl||''
+  return `https://www.google.com/maps/search/?api=1&query=${encodeURIComponent(`${venue.trim()} ${city}`)}`
 }
 function useData() {
   const [data, setData] = useState(loadDemoData)
@@ -175,6 +181,7 @@ function SeatMap({data,update,account}) {
   return (
     <div className="page seat-page">
       <Link className="back-link" to="/"><ArrowLeft size={18}/>Events</Link>
+      {location.state?.eventNotice&&<div className="success-note" role="status" aria-live="polite">{location.state.eventNotice}</div>}
       <div className="seat-header"><h1>{event.title}</h1><p>{dateLabel(event.startsAt)} · {event.venue}, {event.city}</p></div>
       <div className="event-details"><p>{event.description}</p><p>{event.language} · Age {event.ageLimit}+ · <a href={event.mapUrl} target="_blank" rel="noreferrer">Open map</a></p><p><strong>{formatPaise(finalPricePaise(event.pricePaise))} a seat, fee included</strong></p><Link to="/refund-rules">Read refund rules</Link><button className="text-button" onClick={shareEvent}><Share2 size={16}/>Share event</button>{share&&<p className="share-fallback" role="status">{share}</p>}</div>
       {soldOut?(
@@ -320,15 +327,191 @@ function Checkout({data,update,account}) {
     return <div className="page organiser-page"><div className="page-heading"><div><span className="eyebrow">Organiser</span><h1>Dashboard</h1></div><button className="primary-button" onClick={()=>navigate('/organiser/events/new')}>Create event</button></div>{events.map((event)=>{const seats=Object.values(event.seats).flatMap((row)=>Object.values(row));const sold=seats.filter((s)=>s==='booked').length;const waitlist=Object.values(data.waitlists).filter((w)=>w.eventId===event.id).length;return <article className="card organiser-event" key={event.id}><div><h2>{event.title}</h2><p>{dateLabel(event.startsAt)} · {event.venue}</p></div><div className="organiser-metrics"><div><span>Seats sold</span><strong>{sold}</strong></div><div><span>Waitlist</span><strong>{waitlist}</strong></div></div><div className="organiser-actions"><button className="secondary-button" onClick={()=>navigate(`/organiser/events/${event.id}`)}>Edit event</button><Link className="secondary-button" to="/organiser/checkin">Check in</Link></div></article>})}<button className="secondary-button" onClick={()=>navigate('/organiser/checkin')}>Open entry scan</button></div>
   }
   function EventEditor({data,update,account}) {
-    const {id}=useParams(); const existing=id?data.events.find((e)=>e.id===id):null
-    const [title,setTitle]=useState(existing?.title||'');const [description,setDescription]=useState(existing?.description||'');const [type,setType]=useState(existing?.type||'Theatre');const [city,setCity]=useState(existing?.city||'Pune');const [venue,setVenue]=useState(existing?.venue||'');const [date,setDate]=useState(existing?existing.startsAt.slice(0,10):'');const [time,setTime]=useState(existing?existing.startsAt.slice(11,16):'');const [language,setLanguage]=useState(existing?.language||'Hindi');const [age,setAge]=useState(existing?.ageLimit||10);const [rules,setRules]=useState(existing?.rules||'');const [rows,setRows]=useState(existing?.rows||5);const [perRow,setPerRow]=useState(existing?.seatsPerRow||8);const [price,setPrice]=useState(existing?existing.pricePaise/100:200);const [errors,setErrors]=useState({})
-    if(id&&(!existing||existing.organiserId!==account.id))return <Navigate to="/organiser" replace/>
-    const sold=existing&&Object.values(existing.seats).flatMap((row)=>Object.values(row)).some((s)=>s==='booked')
-    const submit=async(status)=>{
-      const next={};if(!title.trim())next.title='Enter a title';if(!venue.trim())next.venue='Enter a venue';if(!date||!time||new Date(`${date}T${time}:00`).getTime()<=Date.now())next.date='Use a future date';if(rows<1||rows>10)next.rows='Use 1 to 10 rows';if(perRow<1||perRow>12)next.seats='Use 1 to 12 seats';if(!Number.isFinite(Number(price))||Number(price)<1)next.price='Enter a valid price';setErrors(next);if(Object.keys(next).length)return
-      await update((draft)=>{const seats={};for(let r=0;r<Number(rows);r++){const row=String.fromCharCode(65+r);seats[row]={};for(let n=1;n<=Number(perRow);n++)seats[row][n]=existing&&sold?existing.seats[row]?.[n]||'available':'available'}const event={id:existing?.id||code('EVT'),title:title.trim(),description,type,city,venue,startsAt:new Date(`${date}T${time}:00`).toISOString(),language,ageLimit:Number(age),rules,rows:Number(rows),seatsPerRow:Number(perRow),pricePaise:Math.round(Number(price)*100),status,organiserId:account.id,mapUrl:`https://www.google.com/maps/search/?api=1&query=${encodeURIComponent(`${venue} ${city}`)}`,seats:existing&&sold?existing.seats:seats};if(existing)draft.events[draft.events.findIndex((e)=>e.id===existing.id)]=event;else draft.events.push(event);return draft})
+    const {id}=useParams()
+    const navigate=useNavigate()
+    const location=useLocation()
+    const [draftId,setDraftId]=useState(null)
+    const eventId=id||draftId
+    const existing=eventId?data.events.find((event)=>event.id===eventId):null
+    const [form,setForm]=useState(()=>{
+      const inputs=existing?getIndiaDateTimeInputs(existing.startsAt):{date:'',time:''}
+      return {
+        title:existing?.title||'',
+        description:existing?.description||'',
+        type:existing?.type||'Theatre',
+        city:existing?.city||'Pune',
+        venue:existing?.venue||'',
+        date:inputs.date,
+        time:inputs.time,
+        language:existing?.language||'Hindi',
+        age:String(existing?.ageLimit||10),
+        rules:existing?.rules||'',
+        rows:String(existing?.rows||5),
+        perRow:String(existing?.seatsPerRow||8),
+        price:String(existing?existing.pricePaise/100:200),
+      }
+    })
+    const [errors,setErrors]=useState({})
+    const [message,setMessage]=useState(()=>location.state?.draftNotice||'')
+    const [saveError,setSaveError]=useState('')
+    const [busyAction,setBusyAction]=useState(null)
+    const [pendingPublish,setPendingPublish]=useState(null)
+    const saving=useRef(false)
+    const formRef=useRef(null)
+    const saveErrorRef=useRef(null)
+    const sold=existing&&Object.values(existing.seats).flatMap((row)=>Object.values(row)).some((seat)=>seat==='booked')
+
+    useEffect(()=>{
+      if(saveError){
+        saveErrorRef.current?.scrollIntoView?.({behavior:'smooth',block:'center'})
+        saveErrorRef.current?.focus()
+      }
+    },[saveError])
+
+    if(eventId&&(!existing||existing.organiserId!==account.id))return <Navigate to="/organiser" replace/>
+
+    const changeField=(field,value)=>{
+      setForm((current)=>({...current,[field]:value}))
+      setErrors((current)=>({...current,[field]:''}))
+      setMessage('')
+      setSaveError('')
     }
-    return <div className="page event-form-page"><Link className="back-link" to="/organiser"><ArrowLeft size={18}/>Dashboard</Link><h1>{existing?'Edit event':'Create event'}</h1><form className="event-form" onSubmit={(e)=>{e.preventDefault();submit('draft')}}><div className="form-grid"><label>Title<input value={title} onChange={(e)=>setTitle(e.target.value)}/><small className="field-error">{errors.title}</small></label><label>Type<select value={type} onChange={(e)=>setType(e.target.value)}><option>Theatre</option><option>Music</option></select></label><label>Description<textarea value={description} onChange={(e)=>setDescription(e.target.value)}/></label><label>City<select value={city} onChange={(e)=>setCity(e.target.value)}><option>Pune</option><option>Mumbai</option></select></label><label>Venue<input value={venue} onChange={(e)=>setVenue(e.target.value)}/><small className="field-error">{errors.venue}</small></label><label>Map link<input value={existing?.mapUrl||''} readOnly/></label><label>Date<input type="date" value={date} onChange={(e)=>setDate(e.target.value)}/><small className="field-error">{errors.date}</small></label><label>Time<input type="time" value={time} onChange={(e)=>setTime(e.target.value)}/></label><label>Language<input value={language} onChange={(e)=>setLanguage(e.target.value)}/></label><label>Age limit<input type="number" value={age} onChange={(e)=>setAge(e.target.value)}/></label><label>Rules<textarea value={rules} onChange={(e)=>setRules(e.target.value)}/></label><label>Rows<input type="number" min="1" max="10" value={rows} disabled={sold} onChange={(e)=>setRows(e.target.value)}/><small className="field-error">{errors.rows}</small></label><label>Seats per row<input type="number" min="1" max="12" value={perRow} disabled={sold} onChange={(e)=>setPerRow(e.target.value)}/><small className="field-error">{errors.seats}</small></label><label>Ticket price (₹)<input type="number" min="1" step="0.01" value={price} onChange={(e)=>setPrice(e.target.value)}/><small className="field-error">{errors.price}</small></label></div><div className="form-actions"><button type="submit" className="secondary-button">Save draft</button><button type="button" className="primary-button" onClick={()=>submit('published')}>Publish</button></div></form></div>
+
+    const persist=async(event,status,isNewEvent)=>{
+      if(saving.current)return
+      saving.current=true
+      setBusyAction(status)
+      setMessage('')
+      setSaveError('')
+      try{
+        await update((draft)=>{
+          draft.events=upsertEvent(draft.events,event)
+          return draft
+        })
+        if(status==='draft'){
+          setMessage('Draft saved')
+          setPendingPublish(null)
+          if(!eventId){
+            setDraftId(event.id)
+            navigate(`/organiser/events/${event.id}`,{replace:true,state:{createdNewEvent:true,draftNotice:'Draft saved'}})
+          }
+          return
+        }
+        navigate(`/events/${event.id}`,{state:{eventNotice:isNewEvent?'Event published':'Changes published'}})
+      }catch(error){
+        const detail=error instanceof Error?error.message:'Unknown error'
+        setSaveError(`Event could not be saved: ${detail}`)
+      }finally{
+        saving.current=false
+        setBusyAction(null)
+      }
+    }
+
+    const submit=async(status)=>{
+      if(saving.current)return
+      const next={}
+      if(!form.title.trim())next.title='Enter a title'
+      if(!form.venue.trim())next.venue='Enter a venue'
+      const eventTime=Date.parse(`${form.date}T${form.time}:00+05:30`)
+      if(!form.date||!form.time||!Number.isFinite(eventTime)||eventTime<=Date.now())next.date='Use a future date and time'
+      if(Number(form.rows)<1||Number(form.rows)>10)next.rows='Use 1 to 10 rows'
+      if(Number(form.perRow)<1||Number(form.perRow)>12)next.perRow='Use 1 to 12 seats'
+      if(!Number.isFinite(Number(form.price))||Number(form.price)<1)next.price='Enter a valid price'
+      setErrors(next)
+      if(Object.keys(next).length){
+        const firstField=Object.keys(next)[0]
+        const field=formRef.current?.querySelector(`[name="${firstField}"]`)
+        field?.scrollIntoView?.({behavior:'smooth',block:'center'})
+        field?.focus()
+        return
+      }
+
+      const rows=Number(form.rows)
+      const perRow=Number(form.perRow)
+      const startsAt=getEventStartsAt(form.date,form.time,existing?.startsAt)
+      const mapUrl=eventMapUrl(existing,form.venue,form.city)
+      const seats={}
+      for(let rowIndex=0;rowIndex<rows;rowIndex+=1){
+        const row=String.fromCharCode(65+rowIndex)
+        seats[row]={}
+        for(let number=1;number<=perRow;number+=1){
+          seats[row][number]=existing?.seats[row]?.[number]||'available'
+        }
+      }
+      const event={
+        id:existing?.id||code('EVT'),
+        title:form.title.trim(),
+        description:form.description,
+        type:form.type,
+        city:form.city,
+        venue:form.venue.trim(),
+        startsAt,
+        language:form.language.trim(),
+        ageLimit:Number(form.age),
+        rules:form.rules,
+        rows,
+        seatsPerRow:perRow,
+        pricePaise:Math.round(Number(form.price)*100),
+        status,
+        organiserId:account.id,
+        mapUrl,
+        seats,
+      }
+      if(status==='published'&&existing&&!hasEventChanges(existing,event)){
+        setMessage('No changes to publish')
+        return
+      }
+      const isNewEvent=!eventId||location.state?.createdNewEvent===true
+      if(status==='published'&&sold&&existing&&(
+        existing.startsAt!==event.startsAt||
+        existing.venue!==event.venue||
+        existing.language!==event.language
+      )){
+        setPendingPublish({event,isNewEvent})
+        return
+      }
+      await persist(event,status,isNewEvent)
+    }
+
+    const confirmPublish=()=>{
+      if(!pendingPublish)return
+      void persist(pendingPublish.event,'published',pendingPublish.isNewEvent)
+    }
+
+    return <div className="page event-form-page">
+      <Link className="back-link" to="/organiser"><ArrowLeft size={18}/>Dashboard</Link>
+      <h1>{existing?'Edit event':'Create event'}</h1>
+      {message&&<div className="success-note" role="status" aria-live="polite">{message}</div>}
+      {saveError&&<div ref={saveErrorRef} className="error-banner" role="alert" tabIndex="-1">{saveError}</div>}
+      <form ref={formRef} className="event-form" onSubmit={(event)=>{event.preventDefault();void submit('draft')}}>
+        <div className="form-grid">
+          <label>Title<input name="title" value={form.title} onChange={(event)=>changeField('title',event.target.value)}/><small className="field-error">{errors.title}</small></label>
+          <label>Type<select name="type" value={form.type} onChange={(event)=>changeField('type',event.target.value)}><option>Theatre</option><option>Music</option></select></label>
+          <label>Description<textarea name="description" value={form.description} onChange={(event)=>changeField('description',event.target.value)}/></label>
+          <label>City<select name="city" value={form.city} onChange={(event)=>changeField('city',event.target.value)}><option>Pune</option><option>Mumbai</option></select></label>
+          <label>Venue<input name="venue" value={form.venue} onChange={(event)=>changeField('venue',event.target.value)}/><small className="field-error">{errors.venue}</small></label>
+          <label>Map link<input value={eventMapUrl(existing,form.venue,form.city)} readOnly/></label>
+          <label>Date<input name="date" type="date" value={form.date} onChange={(event)=>changeField('date',event.target.value)}/><small className="field-error">{errors.date}</small></label>
+          <label>Time<input name="time" type="time" value={form.time} onChange={(event)=>changeField('time',event.target.value)}/></label>
+          <label>Language<input name="language" value={form.language} onChange={(event)=>changeField('language',event.target.value)}/></label>
+          <label>Age limit<input name="age" type="number" value={form.age} onChange={(event)=>changeField('age',event.target.value)}/></label>
+          <label>Rules<textarea name="rules" value={form.rules} onChange={(event)=>changeField('rules',event.target.value)}/></label>
+          <label>Rows<input name="rows" type="number" min="1" max="10" value={form.rows} disabled={sold} onChange={(event)=>changeField('rows',event.target.value)}/><small className="field-error">{errors.rows}</small></label>
+          <label>Seats per row<input name="perRow" type="number" min="1" max="12" value={form.perRow} disabled={sold} onChange={(event)=>changeField('perRow',event.target.value)}/><small className="field-error">{errors.perRow}</small></label>
+          <label>Ticket price (₹)<input name="price" type="number" min="1" step="0.01" value={form.price} onChange={(event)=>changeField('price',event.target.value)}/><small className="field-error">{errors.price}</small></label>
+        </div>
+        <div className="form-actions">
+          {existing?.status!=='published'&&<button type="submit" className="secondary-button" disabled={busyAction!==null}>{busyAction==='draft'?'Saving...':'Save draft'}</button>}
+          <button type="button" className="primary-button" disabled={busyAction!==null} onClick={()=>void submit('published')}>{busyAction==='published'?'Publishing...':existing?.status==='published'?'Publish changes':'Publish'}</button>
+        </div>
+      </form>
+      {pendingPublish&&<div className="dialog-backdrop"><section className="dialog" role="dialog" aria-modal="true" aria-labelledby="sold-change-title">
+        <h2 id="sold-change-title">Publish changes to sold tickets?</h2>
+        <p>Date, time, venue or language has changed while tickets are sold. Ticket holders can claim a full refund.</p>
+        <button className="primary-button" disabled={busyAction!==null} onClick={confirmPublish}>{busyAction==='published'?'Publishing...':'Confirm publish'}</button>
+        <button className="secondary-button" disabled={busyAction!==null} onClick={()=>setPendingPublish(null)}>Cancel</button>
+      </section></div>}
+    </div>
   }
   function CheckIn({data,update}) {
     const [codeValue,setCodeValue]=useState('');const [result,setResult]=useState('');const video=useRef(null);const scanner=useRef(null);const location=useLocation();useEffect(()=>()=>scanner.current?.stop(),[])
