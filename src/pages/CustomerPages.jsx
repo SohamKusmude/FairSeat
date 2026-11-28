@@ -1013,7 +1013,7 @@ export function TicketDetail({ data, update, account }) {
           </div>
           {refunds.length > 0 && (
             <div className="refund-status">
-              <strong>Total refunded {formatPaise(refundTotal)}</strong>
+              <strong>Total refund {formatPaise(refundTotal)}</strong>
               {refunds.map((refund) => (
                 <div className="refund-item" key={refund.id}>
                   <strong>

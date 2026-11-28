@@ -20,10 +20,21 @@ export function checkInTicket(data, { code, eventId, now = Date.now() }) {
   return { data: next, result: 'Valid' }
 }
 
+export function countActiveWaitlistEntries(waitlists, eventId) {
+  return Object.values(waitlists ?? {}).filter((entry) =>
+    entry.eventId === eventId
+    && ['waiting', 'offered', 'accepted'].includes(entry.status),
+  ).length
+}
+
 export function cancelOrganiserEvent(data, { eventId, organiserId, refundIds, now = Date.now() }) {
   const event = data.events.find((item) => item.id === eventId)
   if (!event || event.organiserId !== organiserId) throw new Error('This event is not available')
   if (event.status !== 'published') throw new Error('Only published events can be cancelled')
+  const startsAt = new Date(event.startsAt).getTime()
+  if (!Number.isFinite(startsAt) || startsAt <= now) {
+    throw new Error('Started events cannot be cancelled.')
+  }
 
   const validTickets = data.tickets.filter((ticket) => ticket.eventId === eventId && ticket.status === 'valid')
   for (const ticket of validTickets) {

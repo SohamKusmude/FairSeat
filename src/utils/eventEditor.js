@@ -1,3 +1,5 @@
+import { holdExpiry } from './rules'
+
 const INDIA_TIME_ZONE = 'Asia/Kolkata'
 
 export function getIndiaDateTimeInputs(isoDate) {
@@ -54,23 +56,89 @@ export function upsertEvent(events, event) {
   return events.map((item, itemIndex) => itemIndex === index ? event : item)
 }
 
+function hasSeatLayoutChanged(existing, updated) {
+  return existing.rows !== updated.rows
+    || existing.seatsPerRow !== updated.seatsPerRow
+}
+
+function assertSeatLayoutCanChange(data, existing, updated, now) {
+  if (!hasSeatLayoutChanged(existing, updated)) return
+
+  const hasActiveHold = Object.values(data.holds ?? {}).some((hold) => {
+    if (hold.eventId !== existing.id || hold.status !== 'active') return false
+    const expiresAt = holdExpiry(new Date(hold.heldAt)).getTime()
+    return !Number.isFinite(expiresAt) || expiresAt > now
+  })
+  const hasActiveOffer = Object.values(data.waitlists ?? {}).some((entry) =>
+    entry.eventId === existing.id
+    && ['offered', 'accepted'].includes(entry.status),
+  )
+  const hasSoldTicket = (data.tickets ?? []).some((ticket) =>
+    ticket.eventId === existing.id
+    && ['valid', 'used'].includes(ticket.status),
+  )
+
+  if (hasActiveHold || hasActiveOffer || hasSoldTicket) {
+    throw new Error('Seats are held or sold, so the layout cannot change.')
+  }
+}
+
+export function saveEvent(data, event, now = Date.now()) {
+  const existing = data.events.find((item) => item.id === event.id)
+  if (!existing) {
+    data.events = upsertEvent(data.events, event)
+    return data
+  }
+  if (existing.status === 'cancelled') {
+    throw new Error('Cancelled events cannot be changed.')
+  }
+  if (existing.status === 'published' && event.status !== 'published') {
+    throw new Error('Published events cannot be changed to drafts.')
+  }
+  if (existing.status === 'published'
+      && new Date(existing.startsAt).getTime() <= now
+      && hasEventChanges(existing, event)) {
+    throw new Error('Started events cannot be changed.')
+  }
+
+  assertSeatLayoutCanChange(data, existing, event, now)
+  const eventToSave = hasSeatLayoutChanged(existing, event)
+    ? event
+    : { ...event, seats: existing.seats }
+  data.events = upsertEvent(data.events, eventToSave)
+  return data
+}
+
 export function hasMaterialShowChange(existing, updated) {
   return ['startsAt', 'venue', 'city', 'language'].some((field) => existing[field] !== updated[field])
 }
 
 export function publishEvent(data, event, now = Date.now()) {
   const existing = data.events.find((item) => item.id === event.id)
-  if (existing && hasMaterialShowChange(existing, event)) {
+  if (existing?.status === 'cancelled') {
+    throw new Error('Cancelled events cannot be changed.')
+  }
+  if (existing?.status === 'published'
+      && new Date(existing.startsAt).getTime() <= now
+      && hasEventChanges(existing, event)) {
+    throw new Error('Started events cannot be changed.')
+  }
+  const updatedStartsAt = new Date(event.startsAt).getTime()
+  if (!Number.isFinite(updatedStartsAt) || updatedStartsAt <= now) {
+    throw new Error('Events can only be published before they start.')
+  }
+  const materialShowChange = existing && hasMaterialShowChange(existing, event)
+  const savedData = saveEvent(data, event, now)
+  if (materialShowChange) {
     const changedAt = new Date(now).toISOString()
-    for (const ticket of data.tickets) {
+    for (const ticket of savedData.tickets) {
       if (ticket.eventId === event.id && ticket.status === 'valid') {
         ticket.showChanged = true
         ticket.showChangedAt = changedAt
       }
     }
   }
-  data.events = upsertEvent(data.events, event)
-  return data
+  return savedData
 }
 
 export function validateEventForPublish(event, now = Date.now()) {

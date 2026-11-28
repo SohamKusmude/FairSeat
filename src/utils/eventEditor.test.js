@@ -7,6 +7,7 @@ import {
   isEventBookable,
   isCustomerVisibleEvent,
   publishEvent,
+  saveEvent,
   upsertEvent,
   validateEventForPublish,
 } from './eventEditor'
@@ -140,5 +141,146 @@ describe('organiser event editor helpers', () => {
       rows: 'Use 1 to 10 rows',
       perRow: 'Use 1 to 12 seats',
     })
+  })
+
+  it('refuses a layout change while the current event has an active hold', () => {
+    const now = Date.parse('2026-11-27T12:00:00.000Z')
+    const existing = {
+      id: 'event-1',
+      status: 'published',
+      startsAt: '2026-12-20T13:00:00.000Z',
+      rows: 3,
+      seatsPerRow: 3,
+      seats: { A: { 1: 'available' }, B: { 1: 'available' }, C: { 1: 'available' } },
+    }
+    const data = {
+      events: [existing],
+      holds: {
+        active: {
+          id: 'active',
+          eventId: existing.id,
+          status: 'active',
+          heldAt: new Date(now).toISOString(),
+          seats: ['C3'],
+        },
+      },
+      waitlists: {},
+      tickets: [],
+    }
+    const updated = {
+      ...existing,
+      rows: 1,
+      seatsPerRow: 3,
+      seats: { A: { 1: 'available' } },
+    }
+
+    expect(() => saveEvent(structuredClone(data), updated, now))
+      .toThrow('Seats are held or sold, so the layout cannot change.')
+    expect(() => publishEvent(structuredClone(data), { ...updated, status: 'published' }, now))
+      .toThrow('Seats are held or sold, so the layout cannot change.')
+  })
+
+  it('refuses a layout change while an accepted waitlist offer or used ticket exists', () => {
+    const now = Date.parse('2026-11-27T12:00:00.000Z')
+    const existing = {
+      id: 'event-1',
+      status: 'published',
+      startsAt: '2026-12-20T13:00:00.000Z',
+      rows: 1,
+      seatsPerRow: 2,
+      seats: { A: { 1: 'available', 2: 'available' } },
+    }
+    const updated = {
+      ...existing,
+      rows: 2,
+      seats: { A: { 1: 'available' }, B: { 1: 'available' } },
+    }
+    const data = {
+      events: [existing],
+      holds: {},
+      waitlists: {
+        accepted: { eventId: existing.id, status: 'accepted' },
+      },
+      tickets: [],
+    }
+
+    expect(() => saveEvent(structuredClone(data), updated, now))
+      .toThrow('Seats are held or sold, so the layout cannot change.')
+
+    data.waitlists.accepted.status = 'bought'
+    data.tickets.push({ eventId: existing.id, status: 'used' })
+    expect(() => publishEvent(structuredClone(data), { ...updated, status: 'published' }, now))
+      .toThrow('Seats are held or sold, so the layout cannot change.')
+  })
+
+  it('preserves a seat purchased after the editor loaded its event snapshot', () => {
+    const now = Date.parse('2026-11-27T12:00:00.000Z')
+    const openedEvent = {
+      id: 'event-1',
+      title: 'Before',
+      status: 'published',
+      startsAt: '2026-12-20T13:00:00.000Z',
+      rows: 1,
+      seatsPerRow: 2,
+      seats: { A: { 1: 'available', 2: 'available' } },
+    }
+    const latestData = {
+      events: [{
+        ...openedEvent,
+        seats: { A: { 1: 'booked', 2: 'available' } },
+      }],
+      holds: {},
+      waitlists: {},
+      tickets: [{
+        id: 'ticket',
+        eventId: openedEvent.id,
+        status: 'valid',
+      }],
+    }
+
+    publishEvent(latestData, {
+      ...openedEvent,
+      title: 'After',
+    }, now)
+
+    expect(latestData.events[0].seats.A[1]).toBe('booked')
+    expect(latestData.events[0].seats.A[2]).toBe('available')
+    expect(latestData.events[0].title).toBe('After')
+  })
+
+  it('rejects any attempt to republish a cancelled event', () => {
+    const now = Date.parse('2026-11-27T12:00:00.000Z')
+    const cancelled = {
+      id: 'event-1',
+      status: 'cancelled',
+      startsAt: '2026-12-20T13:00:00.000Z',
+      rows: 1,
+      seatsPerRow: 1,
+      seats: { A: { 1: 'available' } },
+    }
+    const data = { events: [cancelled], tickets: [], holds: {}, waitlists: {} }
+    const attempted = { ...cancelled, status: 'published' }
+
+    expect(() => saveEvent(structuredClone(data), attempted, now))
+      .toThrow('Cancelled events cannot be changed.')
+    expect(() => publishEvent(structuredClone(data), attempted, now))
+      .toThrow('Cancelled events cannot be changed.')
+  })
+
+  it('refuses publication changes to an event whose start time has passed', () => {
+    const now = Date.parse('2026-11-27T12:00:00.000Z')
+    const started = {
+      id: 'event-1',
+      title: 'Before',
+      status: 'published',
+      startsAt: new Date(now - 1).toISOString(),
+      rows: 1,
+      seatsPerRow: 1,
+      seats: { A: { 1: 'available' } },
+    }
+    const data = { events: [started], tickets: [], holds: {}, waitlists: {} }
+
+    expect(() => publishEvent(data, { ...started, title: 'After' }, now))
+      .toThrow('Started events cannot be changed.')
   })
 })

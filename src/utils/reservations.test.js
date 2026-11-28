@@ -64,6 +64,67 @@ describe('reservation state transitions', () => {
     expect(unchanged.data).toBe(result.data)
   })
 
+  it('continues expiring reservations when some seats are missing from the event layout', () => {
+    const source = data({
+      events: [event({ A: { 1: 'held', 2: 'offered' } })],
+      holds: {
+        missing: {
+          id: 'missing',
+          eventId: 'show',
+          accountId: 'customer-one',
+          seats: ['C3'],
+          heldAt: new Date(NOW - 5 * 60 * 1000).toISOString(),
+          status: 'active',
+        },
+        valid: {
+          id: 'valid',
+          eventId: 'show',
+          accountId: 'customer-two',
+          seats: ['A1'],
+          heldAt: new Date(NOW - 5 * 60 * 1000).toISOString(),
+          status: 'active',
+        },
+      },
+      waitlists: {
+        missingOffer: {
+          id: 'missingOffer',
+          eventId: 'show',
+          accountId: 'customer-three',
+          status: 'offered',
+          seat: 'C3',
+          joinedAt: new Date(NOW - 4000).toISOString(),
+          offerUntil: new Date(NOW - 1).toISOString(),
+        },
+        expiredOffer: {
+          id: 'expiredOffer',
+          eventId: 'show',
+          accountId: 'customer-four',
+          status: 'offered',
+          seat: 'A2',
+          joinedAt: new Date(NOW - 3000).toISOString(),
+          offerUntil: new Date(NOW - 1).toISOString(),
+        },
+        next: {
+          id: 'next',
+          eventId: 'show',
+          accountId: 'customer-five',
+          status: 'waiting',
+          joinedAt: new Date(NOW - 2000).toISOString(),
+        },
+      },
+    })
+
+    const result = processExpiredReservations(source, NOW)
+
+    expect(result.data.holds.missing.status).toBe('expired')
+    expect(result.data.holds.valid.status).toBe('expired')
+    expect(result.data.waitlists.missingOffer.status).toBe('expired')
+    expect(result.data.waitlists.expiredOffer.status).toBe('expired')
+    expect(result.data.waitlists.next.status).toBe('offered')
+    expect(result.data.events[0].seats.A[1]).toBe('available')
+    expect(result.data.events[0].seats.A[2]).toBe('offered')
+  })
+
   it('refuses a second active hold and limits a hold to six seats', () => {
     const source = data()
     const first = createSeatHold(source, {
@@ -329,6 +390,57 @@ describe('reservation state transitions', () => {
       refundId: 'second-refund',
       now: NOW + 1000,
     })).toThrow('A full refund is not available')
+  })
+
+  it('passes a released show-change offer to the next waiting person', () => {
+    const source = data({
+      events: [event({ A: { 1: 'booked' } })],
+      tickets: [{
+        id: 'changed-ticket',
+        accountId: 'original-owner',
+        eventId: 'show',
+        seat: 'A1',
+        pricePaise: 20000,
+        feePaise: 1000,
+        status: 'valid',
+        showChanged: true,
+      }],
+      waitlists: {
+        first: {
+          id: 'first',
+          eventId: 'show',
+          accountId: 'first-buyer',
+          status: 'waiting',
+          joinedAt: new Date(NOW - 3000).toISOString(),
+        },
+        next: {
+          id: 'next',
+          eventId: 'show',
+          accountId: 'next-buyer',
+          status: 'waiting',
+          joinedAt: new Date(NOW - 2000).toISOString(),
+        },
+      },
+    })
+    const refunded = claimShowChangeRefund(source, {
+      ticketId: 'changed-ticket',
+      refundId: 'changed-refund',
+      now: NOW,
+    })
+    const accepted = acceptWaitlistOffer(refunded, {
+      entryId: 'first',
+      holdId: 'first-hold',
+      accountId: 'first-buyer',
+      now: NOW + 1000,
+    })
+
+    expect(accepted.holds['first-hold'].rescueTicketId).toBeNull()
+    const released = releaseHold(accepted, 'first-hold', NOW + 2000)
+
+    expect(released.waitlists.first.status).toBe('left')
+    expect(released.waitlists.next.status).toBe('offered')
+    expect(released.waitlists.next.seat).toBe('A1')
+    expect(released.events[0].seats.A[1]).toBe('offered')
   })
 
   it('keeps accepted offers active until payment and adds one 40% seat-resale refund', () => {

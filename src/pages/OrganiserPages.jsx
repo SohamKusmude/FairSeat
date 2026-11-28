@@ -9,7 +9,11 @@ import {
 } from "react-router-dom";
 import { ArrowLeft } from "lucide-react";
 import QrScanner from "qr-scanner";
-import { cancelOrganiserEvent, checkInTicket } from "../utils/organiserEvents";
+import {
+  cancelOrganiserEvent,
+  checkInTicket,
+  countActiveWaitlistEntries,
+} from "../utils/organiserEvents";
 import { createSeatLayout } from "../utils/seatMap";
 import {
   getEventStartsAt,
@@ -18,7 +22,7 @@ import {
   hasEventChanges,
   isCustomerVisibleEvent,
   publishEvent,
-  upsertEvent,
+  saveEvent,
   validateEventForPublish,
 } from "../utils/eventEditor";
 import { code, dateLabel, eventMapUrl } from "../utils/appHelpers";
@@ -29,6 +33,7 @@ export function OrganiserGuard({ account, children }) {
 
 export function Organiser({ data, account, update }) {
   const navigate = useNavigate();
+  const [renderedAt] = useState(Date.now);
   const [filter, setFilter] = useState("all");
   const [pendingPublish, setPendingPublish] = useState(null);
   const [publishingId, setPublishingId] = useState("");
@@ -80,15 +85,18 @@ export function Organiser({ data, account, update }) {
     setPublishError("");
     try {
       await update((draft) => {
-        const index = draft.events.findIndex(
+        const currentEvent = draft.events.find(
           (event) =>
             event.id === pendingPublish.id && event.organiserId === account.id,
         );
-        if (index < 0) throw new Error("This event is no longer available.");
-        if (draft.events[index].status !== "draft")
+        if (!currentEvent) throw new Error("This event is no longer available.");
+        if (currentEvent.status !== "draft")
           throw new Error("This event is no longer a draft.");
-        draft.events[index] = { ...draft.events[index], status: "published" };
-        return draft;
+        const currentErrors = validateEventForPublish(currentEvent);
+        if (Object.keys(currentErrors).length) {
+          throw new Error("This draft needs valid details before it can be published.");
+        }
+        return publishEvent(draft, { ...currentEvent, status: "published" });
       });
       navigate(`/events/${pendingPublish.id}`, {
         state: { eventNotice: "Event published" },
@@ -198,9 +206,7 @@ export function Organiser({ data, account, update }) {
               Object.values(row),
             );
             const sold = seats.filter((seat) => seat === "booked").length;
-            const waitlist = Object.values(data.waitlists).filter(
-              (entry) => entry.eventId === event.id,
-            ).length;
+            const waitlist = countActiveWaitlistEntries(data.waitlists, event.id);
             return (
               <article
                 className={`card organiser-event organiser-event-${event.status}`}
@@ -237,12 +243,14 @@ export function Organiser({ data, account, update }) {
                   </div>
                 )}
                 <div className="organiser-actions">
-                  <button
-                    className="secondary-button"
-                    onClick={() => navigate(`/organiser/events/${event.id}`)}
-                  >
-                    {isDraft ? "Edit draft" : "Edit event"}
-                  </button>
+                  {event.status !== "cancelled" && (
+                    <button
+                      className="secondary-button"
+                      onClick={() => navigate(`/organiser/events/${event.id}`)}
+                    >
+                      {isDraft ? "Edit draft" : "Edit event"}
+                    </button>
+                  )}
                   {isDraft ? (
                     <button
                       className="primary-button"
@@ -259,7 +267,9 @@ export function Organiser({ data, account, update }) {
                       Check in
                     </Link>
                   ) : null}
-                  {event.status === "published" && (
+                  {event.status === "published"
+                    && Number.isFinite(new Date(event.startsAt).getTime())
+                    && new Date(event.startsAt).getTime() > renderedAt && (
                     <button
                       className="danger-button"
                       disabled={cancellingId === event.id}
@@ -421,6 +431,8 @@ export function EventEditor({ data, update, account }) {
 
   if (eventId && (!existing || existing.organiserId !== account.id))
     return <Navigate to="/organiser" replace />;
+  if (existing?.status === "cancelled")
+    return <Navigate to="/organiser" replace />;
 
   const changeField = (field, value) => {
     setForm((current) => ({ ...current, [field]: value }));
@@ -438,8 +450,7 @@ export function EventEditor({ data, update, account }) {
     try {
       await update((draft) => {
         if (status === "published") return publishEvent(draft, event);
-        draft.events = upsertEvent(draft.events, event);
-        return draft;
+        return saveEvent(draft, event);
       });
       if (status === "draft") {
         setMessage("Draft saved. Publish it when you are ready.");

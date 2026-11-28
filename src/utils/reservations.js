@@ -27,9 +27,19 @@ function setSeatState(data, eventId, label, status) {
   event.seats[parts.row][parts.number] = status
 }
 
+function trySetSeatState(data, eventId, label, status) {
+  const parts = seatParts(label)
+  const event = data.events.find((item) => item.id === eventId)
+  if (!parts || !event?.seats?.[parts.row] || !(parts.number in event.seats[parts.row])) {
+    return false
+  }
+  event.seats[parts.row][parts.number] = status
+  return true
+}
+
 function offerSeatToNextWaiting(data, eventId, seat, rescueTicketId, now) {
   const event = data.events.find((item) => item.id === eventId)
-  if (!event) throw new Error(`Event ${eventId} could not be found`)
+  if (!event || !trySetSeatState(data, eventId, seat, 'available')) return false
 
   const next = Object.values(data.waitlists)
     .filter((entry) => entry.eventId === eventId && entry.status === 'waiting')
@@ -41,11 +51,11 @@ function offerSeatToNextWaiting(data, eventId, seat, rescueTicketId, now) {
     next.offerUntil = offerExpiry(new Date(now)).toISOString()
     next.seat = seat
     next.rescueTicketId = rescueTicketId || null
-    setSeatState(data, eventId, seat, 'offered')
-    return
+    trySetSeatState(data, eventId, seat, 'offered')
+    return true
   }
 
-  setSeatState(data, eventId, seat, 'available')
+  return true
 }
 
 function exitHold(data, hold, status, now) {
@@ -61,10 +71,10 @@ function exitHold(data, hold, status, now) {
   }
 
   for (const seat of hold.seats) {
-    if (hold.rescueTicketId && hold.seats.length === 1) {
+    if ((hold.waitlistEntryId || hold.rescueTicketId) && hold.seats.length === 1) {
       offerSeatToNextWaiting(data, hold.eventId, seat, hold.rescueTicketId, now)
     } else {
-      setSeatState(data, hold.eventId, seat, 'available')
+      trySetSeatState(data, hold.eventId, seat, 'available')
     }
   }
   return true

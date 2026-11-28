@@ -1,5 +1,9 @@
 import { describe, expect, it } from 'vitest'
-import { cancelOrganiserEvent, checkInTicket } from './organiserEvents'
+import {
+  cancelOrganiserEvent,
+  checkInTicket,
+  countActiveWaitlistEntries,
+} from './organiserEvents'
 
 const NOW = Date.parse('2026-11-27T12:00:00.000Z')
 
@@ -8,6 +12,7 @@ function event(id, overrides = {}) {
     id,
     organiserId: 'organiser',
     status: 'published',
+    startsAt: '2026-12-20T13:00:00.000Z',
     seats: { A: { 1: 'booked', 2: 'held', 3: 'offered' } },
     ...overrides,
   }
@@ -77,5 +82,54 @@ describe('organiser event transitions', () => {
     expect(result.waitlists.bought.status).toBe('bought')
     expect(Object.values(result.events[0].seats.A)).toEqual(['available', 'available', 'available'])
     expect(data.events[0].status).toBe('published')
+  })
+
+  it('refuses to cancel an event after it has started', () => {
+    const data = {
+      events: [event('started', { startsAt: new Date(NOW - 1).toISOString() })],
+      tickets: [],
+      holds: {},
+      waitlists: {},
+      refunds: {},
+    }
+
+    expect(() => cancelOrganiserEvent(data, {
+      eventId: 'started',
+      organiserId: 'organiser',
+      refundIds: {},
+      now: NOW,
+    })).toThrow('Started events cannot be cancelled.')
+    expect(data.events[0].status).toBe('published')
+  })
+
+  it('continues to check in valid tickets after their show has started', () => {
+    const data = {
+      events: [event('started', { startsAt: new Date(NOW - 1).toISOString() })],
+      tickets: [{
+        id: 'ticket',
+        code: 'TKT-STARTED',
+        eventId: 'started',
+        status: 'valid',
+      }],
+    }
+
+    expect(checkInTicket(data, {
+      code: 'TKT-STARTED',
+      eventId: 'started',
+      now: NOW,
+    }).result).toBe('Valid')
+  })
+
+  it('counts only active waitlist entries for the dashboard', () => {
+    const waitlists = {
+      waiting: { eventId: 'show', status: 'waiting' },
+      offered: { eventId: 'show', status: 'offered' },
+      accepted: { eventId: 'show', status: 'accepted' },
+      left: { eventId: 'show', status: 'left' },
+      closed: { eventId: 'show', status: 'closed' },
+      other: { eventId: 'other-show', status: 'waiting' },
+    }
+
+    expect(countActiveWaitlistEntries(waitlists, 'show')).toBe(3)
   })
 })
